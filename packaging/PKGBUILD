@@ -1,0 +1,43 @@
+pkgbase=imperium-arcore
+pkgname=('imperium-arcore' 'imperium-arcore-tui')
+pkgver=0.1.0
+pkgrel=1
+arch=('x86_64' 'aarch64')
+url="https://github.com/TheFarNickel/Imperium-Arcore"
+license=('MIT')
+makedepends=('cargo' 'git' 'gtk4' 'libadwaita')
+options=('!lto')
+
+build() {
+    cd "$startdir/.."
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo build --frozen --release --no-default-features --features gui --bin imperium-arcore
+    cargo build --frozen --release --no-default-features --features tui --bin imperium-arcore-tui
+}
+
+package_imperium-arcore() {
+    pkgdesc="Sovereign GTK4/Libadwaita Universal App Store & AppImage Manager for Arch Linux"
+    depends=('gtk4' 'libadwaita' 'pacman' 'polkit')
+    optdepends=('paru: AUR helper for building AUR packages'
+                'yay: alternative AUR helper'
+                'flatpak: Flatpak/Flathub application support')
+
+    cd "$startdir/.."
+    install -Dm755 "target/release/imperium-arcore" "$pkgdir/usr/bin/imperium-arcore"
+    install -Dm644 "packaging/io.github.imperium_arcore.App.desktop" "$pkgdir/usr/share/applications/io.github.imperium_arcore.App.desktop"
+    install -Dm644 "assets/imperium-arcore.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/imperium-arcore.png"
+}
+
+package_imperium-arcore-tui() {
+    pkgdesc="Sovereign Ratatui TUI Universal App Store & AppImage Manager for Arch Linux"
+    depends=('pacman' 'polkit')
+    optdepends=('paru: AUR helper for building AUR packages'
+                'yay: alternative AUR helper'
+                'flatpak: Flatpak/Flathub application support')
+
+    cd "$startdir/.."
+    install -Dm755 "target/release/imperium-arcore-tui" "$pkgdir/usr/bin/imperium-arcore-tui"
+    install -Dm644 "packaging/imperium-arcore-tui.desktop" "$pkgdir/usr/share/applications/imperium-arcore-tui.desktop"
+    install -Dm644 "assets/imperium-arcore.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/imperium-arcore.png"
+}

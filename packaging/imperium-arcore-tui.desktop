@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Imperium Arcore (TUI)
+GenericName=Universal Terminal Package Manager
+Comment=Sovereign Ratatui TUI App Store for Arch Official, Chaotic-AUR, AUR, Flatpak, and AppImages
+Exec=imperium-arcore-tui
+Icon=imperium-arcore
+Terminal=true
+Categories=System;PackageManager;ConsoleOnly;
+Keywords=arch;aur;flatpak;appimage;pacman;store;tui;terminal;

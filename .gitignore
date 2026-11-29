@@ -1,0 +1,6 @@
+/target
+/dist
+.superpowers/
+packaging/pkg/
+packaging/src/
+*.pkg.tar.zst

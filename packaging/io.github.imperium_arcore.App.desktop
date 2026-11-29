@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Imperium Arcore
+GenericName=Universal Package Manager
+Comment=Sovereign Rust App Store for Arch Official, Chaotic-AUR, AUR, Flatpak, and AppImages
+Exec=imperium-arcore
+Icon=imperium-arcore
+Terminal=false
+Categories=System;PackageManager;
+Keywords=arch;aur;flatpak;appimage;pacman;store;package;
+StartupWMClass=io.github.imperium_arcore.App
