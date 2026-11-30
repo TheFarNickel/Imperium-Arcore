@@ -175,6 +175,7 @@ pub enum TaskKind {
         id: String,
         as_explicit: bool,
     },
+    EnableChaoticAur,
 }
 
 impl TaskKind {
@@ -200,6 +201,7 @@ impl TaskKind {
                     format!("Marking {id} as dependency")
                 }
             }
+            TaskKind::EnableChaoticAur => "Enabling Chaotic-AUR repository".to_string(),
         }
     }
 }

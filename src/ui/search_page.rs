@@ -15,7 +15,7 @@ use crate::model::{PackageSource, PackageSummary, SourceFilter, TaskKind};
 use crate::ui::detail_pane::launch_summary;
 use crate::ui::icons::has_resolved_icon;
 use crate::ui::runtime;
-use crate::ui::widgets::{build_app_card, build_hero_carousel};
+use crate::ui::widgets::{build_app_card, build_hero_carousel, confirm_simple};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExploreFilter {
@@ -211,6 +211,45 @@ impl SearchPage {
             .description("Try a different query or switch source filters above.")
             .build();
         content_stack.add_named(&empty_page, Some("empty"));
+
+        let chaotic_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        chaotic_actions.set_halign(gtk4::Align::Center);
+        let enable_chaotic_btn = gtk4::Button::with_label("Enable Chaotic-AUR");
+        enable_chaotic_btn.add_css_class("cyan-action-btn");
+        {
+            let runner_c = runner.clone();
+            let toast_c = Rc::clone(&on_toast);
+            enable_chaotic_btn.connect_clicked(move |btn| {
+                let runner_i = runner_c.clone();
+                let toast_i = Rc::clone(&toast_c);
+                let btn_c = btn.clone();
+                confirm_simple(
+                    btn,
+                    "Enable Chaotic-AUR Repository?",
+                    "This will import the official Chaotic-AUR signing key, install chaotic-keyring & chaotic-mirrorlist, add [chaotic-aur] to /etc/pacman.conf, and sync pacman.",
+                    "Enable Chaotic-AUR",
+                    Rc::new(move || {
+                        if runner_i.enqueue(TaskKind::EnableChaoticAur) {
+                            btn_c.set_label("Enabling...");
+                            btn_c.set_sensitive(false);
+                            toast_i("Enabling Chaotic-AUR repository...".to_string());
+                        }
+                    }),
+                );
+            });
+        }
+        let chaotic_link = gtk4::LinkButton::with_label("https://aur.chaotic.cx/", "Visit aur.chaotic.cx");
+        chaotic_link.add_css_class("subtle-pill-btn");
+        chaotic_actions.append(&enable_chaotic_btn);
+        chaotic_actions.append(&chaotic_link);
+
+        let chaotic_empty = adw::StatusPage::builder()
+            .icon_name("network-server-symbolic")
+            .title("Chaotic-AUR Not Configured")
+            .description("Chaotic-AUR is not enabled in /etc/pacman.conf yet. Enable it to browse and install thousands of prebuilt AUR binaries without compiling.")
+            .child(&chaotic_actions)
+            .build();
+        content_stack.add_named(&chaotic_empty, Some("chaotic-empty"));
 
         let grid_wrap = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
         let flow_box = gtk4::FlowBox::builder()
@@ -599,7 +638,11 @@ impl SearchPage {
 
         if items.is_empty() {
             self.load_more_btn.set_visible(false);
-            self.content_stack.set_visible_child_name("empty");
+            if self.filter.get() == ExploreFilter::ChaoticAur && self.query.borrow().is_empty() {
+                self.content_stack.set_visible_child_name("chaotic-empty");
+            } else {
+                self.content_stack.set_visible_child_name("empty");
+            }
             return;
         }
 
