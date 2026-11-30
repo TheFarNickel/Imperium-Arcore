@@ -12,6 +12,12 @@ fn page_cache() -> &'static Mutex<HashMap<String, (Vec<PackageSummary>, bool)>> 
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+pub fn clear_page_cache() {
+    if let Ok(mut guard) = page_cache().lock() {
+        guard.clear();
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Category {
     All,

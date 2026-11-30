@@ -193,6 +193,7 @@ impl DetailPane {
                 if pane.load_gen.get() != next_gen {
                     return;
                 }
+                *pane.current.borrow_mut() = Some(detail.summary.clone());
                 pane.render_detail(detail);
             }
         });
@@ -286,13 +287,21 @@ impl DetailPane {
                 "cyan-action-btn"
             });
             let runner_c = self.runner.clone();
+            let toast_c = Rc::clone(&self.on_toast);
             let s_c = summary.clone();
-            install_btn.connect_clicked(move |_| {
-                runner_c.enqueue(TaskKind::Install {
+            install_btn.connect_clicked(move |btn| {
+                let queued = runner_c.enqueue(TaskKind::Install {
                     id: s_c.id.clone(),
                     name: s_c.name.clone(),
                     source: s_c.source.clone(),
                 });
+                if queued {
+                    btn.set_label("Installing...");
+                    btn.set_sensitive(false);
+                    toast_c(format!("Queued install for {}", s_c.name));
+                } else {
+                    toast_c(format!("{} is already queued", s_c.name));
+                }
             });
             actions.append(&install_btn);
         } else if !summary.installed {
@@ -300,11 +309,20 @@ impl DetailPane {
                 let install_btn = gtk4::Button::with_label("Install from GitHub");
                 install_btn.add_css_class("cyan-action-btn");
                 let runner_c = self.runner.clone();
+                let toast_c = Rc::clone(&self.on_toast);
                 let repo_s = repo.to_string();
-                install_btn.connect_clicked(move |_| {
-                    runner_c.enqueue(TaskKind::DownloadAppImageGitHub {
+                let pkg_name = summary.name.clone();
+                install_btn.connect_clicked(move |btn| {
+                    let queued = runner_c.enqueue(TaskKind::DownloadAppImageGitHub {
                         repo: repo_s.clone(),
                     });
+                    if queued {
+                        btn.set_label("Downloading...");
+                        btn.set_sensitive(false);
+                        toast_c(format!("Downloading {pkg_name} from GitHub Releases..."));
+                    } else {
+                        toast_c(format!("{pkg_name} is already downloading"));
+                    }
                 });
                 actions.append(&install_btn);
             }
@@ -1155,19 +1173,24 @@ async fn fetch_detail(summary: &PackageSummary) -> Result<PackageDetail, StoreEr
     match &summary.source {
         PackageSource::AppImage => appimage::get_appimage_detail(&summary.id),
         PackageSource::Flatpak(remote) => {
-            flatpak::get_flatpak_detail(&summary.id, remote, summary.installed).await
+            let installed_map = flatpak::installed_flatpaks_map().await;
+            let is_inst = installed_map.contains_key(&summary.id);
+            flatpak::get_flatpak_detail(&summary.id, remote, is_inst).await
         }
         PackageSource::Aur => {
             let installed_map = pacman::installed_versions_map().await.unwrap_or_default();
+            let is_inst = installed_map.contains_key(&summary.id);
             if let Ok(client) = AurClient::new() {
                 if let Ok(d) = client.get_aur_detail(&summary.id, &installed_map).await {
                     return Ok(d);
                 }
             }
-            pacman::get_official_detail(&summary.id, summary.installed).await
+            pacman::get_official_detail(&summary.id, is_inst).await
         }
         PackageSource::Official(_) | PackageSource::ChaoticAur => {
-            pacman::get_official_detail(&summary.id, summary.installed).await
+            let installed_map = pacman::installed_versions_map().await.unwrap_or_default();
+            let is_inst = installed_map.contains_key(&summary.id);
+            pacman::get_official_detail(&summary.id, is_inst).await
         }
     }
 }

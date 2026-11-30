@@ -240,6 +240,7 @@ pub fn classify_exit_status(code: Option<i32>, cancelled: bool) -> (bool, String
 pub struct TaskRunnerHandle {
     tx: mpsc::UnboundedSender<TaskKind>,
     pending: Arc<AtomicUsize>,
+    in_flight: Arc<Mutex<Vec<TaskKind>>>,
     cancel_slot: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     helper_pref: Arc<Mutex<HelperPreference>>,
     appimage_dir: Arc<Mutex<String>>,
@@ -251,12 +252,14 @@ impl TaskRunnerHandle {
         let (tx, mut rx) = mpsc::unbounded_channel::<TaskKind>();
         let (event_tx, event_rx) = async_channel::unbounded::<TaskEvent>();
         let pending = Arc::new(AtomicUsize::new(0));
+        let in_flight: Arc<Mutex<Vec<TaskKind>>> = Arc::new(Mutex::new(Vec::new()));
         let cancel_slot: Arc<Mutex<Option<oneshot::Sender<()>>>> = Arc::new(Mutex::new(None));
         let default_cfg = AppConfig::load();
         let helper_pref = Arc::new(Mutex::new(default_cfg.aur_helper));
         let appimage_dir = Arc::new(Mutex::new(default_cfg.appimage_dir));
 
         let worker_pending = Arc::clone(&pending);
+        let worker_in_flight = Arc::clone(&in_flight);
         let worker_cancel = Arc::clone(&cancel_slot);
         let worker_helper = Arc::clone(&helper_pref);
         let worker_dir = Arc::clone(&appimage_dir);
@@ -280,12 +283,19 @@ impl TaskRunnerHandle {
                     .unwrap_or_else(|_| PathBuf::from(AppConfig::default().appimage_dir));
 
                 run_single_task(&task, helper, &dest, &worker_events, &worker_cancel).await;
+
+                if let Ok(mut guard) = worker_in_flight.lock() {
+                    if let Some(pos) = guard.iter().position(|t| t == &task) {
+                        guard.remove(pos);
+                    }
+                }
             }
         });
 
         let handle = Self {
             tx,
             pending,
+            in_flight,
             cancel_slot,
             helper_pref,
             appimage_dir,
@@ -306,12 +316,19 @@ impl TaskRunnerHandle {
         }
     }
 
-    pub fn enqueue(&self, task: TaskKind) {
+    pub fn enqueue(&self, task: TaskKind) -> bool {
+        if let Ok(mut guard) = self.in_flight.lock() {
+            if guard.contains(&task) {
+                return false;
+            }
+            guard.push(task.clone());
+        }
         let count = self.pending.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = self
             .event_tx
             .try_send(TaskEvent::QueueUpdated { pending: count });
         let _ = self.tx.send(task);
+        true
     }
 
     pub fn cancel_current(&self) {
@@ -523,6 +540,7 @@ async fn run_command_spec(
 
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     unsafe {
@@ -581,17 +599,12 @@ async fn run_command_spec(
         *guard = None;
     }
 
-    for task in [stdout_task, stderr_task].into_iter().flatten() {
-        if cancelled {
-            let mut task = task;
-            if tokio::time::timeout(Duration::from_millis(250), &mut task)
-                .await
-                .is_err()
-            {
-                task.abort();
-            }
-        } else {
-            let _ = task.await;
+    for mut task in [stdout_task, stderr_task].into_iter().flatten() {
+        if tokio::time::timeout(Duration::from_millis(500), &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
         }
     }
 

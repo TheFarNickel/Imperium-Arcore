@@ -1,6 +1,6 @@
 pkgbase=imperium-arcore
 pkgname=('imperium-arcore' 'imperium-arcore-tui')
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 arch=('x86_64' 'aarch64')
 url="https://github.com/TheFarNickel/Imperium-Arcore"

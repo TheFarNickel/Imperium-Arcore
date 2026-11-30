@@ -369,6 +369,7 @@ pub fn build_window(app: &adw::Application) -> adw::ApplicationWindow {
                 } = event
                 {
                     if success {
+                        crate::backend::featured::clear_page_cache();
                         toast_c(format!("Completed: {label}"));
                         search_c.refresh_current();
                         installed_c.reload();

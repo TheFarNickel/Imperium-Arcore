@@ -1,6 +1,6 @@
 [package]
 name = "imperium-arcore"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Sovereign universal package and AppImage manager (Official, Chaotic-AUR, AUR, Flatpak, AppImage) with GTK4 GUI and Ratatui TUI"
 

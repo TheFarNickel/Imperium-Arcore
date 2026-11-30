@@ -160,6 +160,7 @@ impl TaskDrawer {
             }
             TaskEvent::QueueUpdated { pending } => {
                 if *pending > 0 {
+                    self.root.set_visible(true);
                     self.queue_label.set_text(&format!("(+{pending} queued)"));
                     self.queue_label.set_visible(true);
                 } else {
