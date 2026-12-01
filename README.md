@@ -16,7 +16,7 @@
 
 ---
 
-## Quick Install — Prebuilt Binaries (No Compilation, Zero CPU Burn)
+## Quick Install — Prebuilt Binaries (No Compilation)
 
 No Rust toolchain needed. Every command below downloads the official prebuilt `x86_64` binaries directly from [GitHub Releases](https://github.com/TheFarNickel/Imperium-Arcore/releases/latest), verifies `SHA256SUMS.txt`, installs desktop icons & `.desktop` launchers, and updates icon caches automatically.
 
