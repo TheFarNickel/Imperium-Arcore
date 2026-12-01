@@ -1043,19 +1043,19 @@ fn draw_detail_panel(
         let splash = vec![
             Line::from(""),
             Line::from(Span::styled(
-                "     ◢▲◣      ██╗███╗   ███╗   ██████╗ ██████╗ ██████╗ ███████╗",
+                "     ◢▲◣      ██╗███╗   ███╗   ██████╗ ██████╗ ██████╗ ███████╗ ",
                 Style::default().fg(ACCENT_CYAN),
             )),
             Line::from(Span::styled(
-                "    ◢◤█◥◣     ██║████╗ ████║  ██╔════╝██╔═══██╗██╔══██╗██╔════╝",
+                "    ◢◤█◥◣     ██║████╗ ████║  ██╔════╝██╔═══██╗██╔══██╗██╔════╝ ",
                 Style::default().fg(ACCENT_CYAN),
             )),
             Line::from(Span::styled(
-                "   ◢◤ █ ◥◣    ██║██╔████╔██║  ██║     ██║   ██║██████╔╝█████╗  ",
+                "   ◢◤ █ ◥◣    ██║██╔████╔██║  ██║     ██║   ██║██████╔╝█████╗   ",
                 Style::default().fg(ACCENT_CYAN),
             )),
             Line::from(Span::styled(
-                "  ◢◤  ◈  ◥◣   ██║██║╚██╔╝██║  ██║     ██║   ██║██╔══██╗██╔══╝  ",
+                "  ◢◤  ◈  ◥◣   ██║██║╚██╔╝██║  ██║     ██║   ██║██╔══██╗██╔══╝   ",
                 Style::default().fg(ACCENT_CYAN),
             )),
             Line::from(Span::styled(
