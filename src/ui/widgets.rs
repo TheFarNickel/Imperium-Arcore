@@ -298,6 +298,7 @@ pub fn build_app_card(
     title.add_css_class("card-title");
     title.set_xalign(0.0);
     title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    title.set_max_width_chars(24);
 
     let desc_text = if pkg.description.is_empty() {
         pkg.id.clone()
@@ -310,6 +311,8 @@ pub fn build_app_card(
     desc.set_wrap(true);
     desc.set_lines(2);
     desc.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    desc.set_width_chars(16);
+    desc.set_max_width_chars(30);
 
     let bottom_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     bottom_row.set_margin_top(6);
