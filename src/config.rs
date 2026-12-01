@@ -143,6 +143,8 @@ pub struct AppConfig {
     pub tui_icons: bool,
     #[serde(default = "default_true")]
     pub show_promo: bool,
+    #[serde(default)]
+    pub remember_password: bool,
 }
 
 impl Default for AppConfig {
@@ -155,6 +157,7 @@ impl Default for AppConfig {
             appimage_dir: default_appimage_dir(),
             tui_icons: true,
             show_promo: true,
+            remember_password: false,
         }
     }
 }
@@ -213,6 +216,7 @@ mod tests {
             appimage_dir: "/tmp/apps".into(),
             tui_icons: false,
             show_promo: false,
+            remember_password: true,
         };
         custom.save_to(&path).unwrap();
         assert_eq!(AppConfig::load_from(&path), custom);

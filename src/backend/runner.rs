@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -9,6 +9,7 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::backend::appimage;
+use crate::backend::auth;
 use crate::backend::flatpak;
 use crate::config::{AppConfig, HelperPreference};
 use crate::model::{PackageSource, TaskEvent, TaskKind};
@@ -253,6 +254,7 @@ pub struct TaskRunnerHandle {
     cancel_slot: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     helper_pref: Arc<Mutex<HelperPreference>>,
     appimage_dir: Arc<Mutex<String>>,
+    remember_password: Arc<AtomicBool>,
     event_tx: async_channel::Sender<TaskEvent>,
 }
 
@@ -266,12 +268,14 @@ impl TaskRunnerHandle {
         let default_cfg = AppConfig::load();
         let helper_pref = Arc::new(Mutex::new(default_cfg.aur_helper));
         let appimage_dir = Arc::new(Mutex::new(default_cfg.appimage_dir));
+        let remember_password = Arc::new(AtomicBool::new(default_cfg.remember_password));
 
         let worker_pending = Arc::clone(&pending);
         let worker_in_flight = Arc::clone(&in_flight);
         let worker_cancel = Arc::clone(&cancel_slot);
         let worker_helper = Arc::clone(&helper_pref);
         let worker_dir = Arc::clone(&appimage_dir);
+        let worker_auth = Arc::clone(&remember_password);
         let worker_events = event_tx.clone();
 
         rt.spawn(async move {
@@ -290,8 +294,17 @@ impl TaskRunnerHandle {
                     .lock()
                     .map(|g| PathBuf::from(g.clone()))
                     .unwrap_or_else(|_| PathBuf::from(AppConfig::default().appimage_dir));
+                let use_saved_auth = worker_auth.load(Ordering::SeqCst);
 
-                run_single_task(&task, helper, &dest, &worker_events, &worker_cancel).await;
+                run_single_task(
+                    &task,
+                    helper,
+                    &dest,
+                    use_saved_auth,
+                    &worker_events,
+                    &worker_cancel,
+                )
+                .await;
 
                 if let Ok(mut guard) = worker_in_flight.lock() {
                     if let Some(pos) = guard.iter().position(|t| t == &task) {
@@ -308,6 +321,7 @@ impl TaskRunnerHandle {
             cancel_slot,
             helper_pref,
             appimage_dir,
+            remember_password,
             event_tx,
         };
         (handle, event_rx)
@@ -323,6 +337,10 @@ impl TaskRunnerHandle {
         if let Ok(mut guard) = self.appimage_dir.lock() {
             *guard = dir;
         }
+    }
+
+    pub fn set_remember_password(&self, enabled: bool) {
+        self.remember_password.store(enabled, Ordering::SeqCst);
     }
 
     pub fn enqueue(&self, task: TaskKind) -> bool {
@@ -353,6 +371,7 @@ async fn run_single_task(
     task: &TaskKind,
     helper: HelperKind,
     appimage_dir: &Path,
+    use_saved_auth: bool,
     events: &async_channel::Sender<TaskEvent>,
     cancel_slot: &Arc<Mutex<Option<oneshot::Sender<()>>>>,
 ) {
@@ -468,7 +487,7 @@ async fn run_single_task(
         return;
     };
 
-    let (mut ok, mut msg) = run_command_spec(&spec, events, cancel_slot).await;
+    let (mut ok, mut msg) = run_command_spec(&spec, use_saved_auth, events, cancel_slot).await;
 
     if ok && matches!(task, TaskKind::UpdateAll) {
         if flatpak::is_available() {
@@ -480,7 +499,7 @@ async fn run_single_task(
             let _ = events
                 .send(TaskEvent::LogLine("==> Updating Flatpak apps...".into()))
                 .await;
-            let (fp_ok, fp_msg) = run_command_spec(&fp_spec, events, cancel_slot).await;
+            let (fp_ok, fp_msg) = run_command_spec(&fp_spec, false, events, cancel_slot).await;
             if !fp_ok {
                 ok = false;
                 msg = format!("System updated, Flatpak failed: {fp_msg}");
@@ -525,8 +544,60 @@ async fn run_single_task(
         .await;
 }
 
+fn rewrite_for_sudo_askpass(spec: &CommandSpec) -> CommandSpec {
+    if spec.program == "pkexec" {
+        let mut args = Vec::with_capacity(spec.args.len() + 1);
+        args.push("-A".to_string());
+        args.extend(spec.args.iter().cloned());
+        return CommandSpec {
+            program: "sudo".to_string(),
+            args,
+            needs_pacman_lock_check: spec.needs_pacman_lock_check,
+        };
+    }
+
+    if spec.program == "paru" || spec.program == "yay" {
+        let mut args = Vec::with_capacity(spec.args.len() + 2);
+        let mut i = 0;
+        while i < spec.args.len() {
+            if spec.args[i] == "--sudo" && spec.args.get(i + 1).map(|s| s.as_str()) == Some("pkexec")
+            {
+                args.push("--sudo".to_string());
+                args.push("sudo".to_string());
+                args.push("--sudoflags".to_string());
+                args.push("-A".to_string());
+                i += 2;
+                continue;
+            }
+            args.push(spec.args[i].clone());
+            i += 1;
+        }
+        return CommandSpec {
+            program: spec.program.clone(),
+            args,
+            needs_pacman_lock_check: spec.needs_pacman_lock_check,
+        };
+    }
+
+    if spec.program == "sh" {
+        let args = spec
+            .args
+            .iter()
+            .map(|a| a.replace("PACMAN_AUTH=pkexec", "PACMAN_AUTH='sudo -A'"))
+            .collect();
+        return CommandSpec {
+            program: spec.program.clone(),
+            args,
+            needs_pacman_lock_check: spec.needs_pacman_lock_check,
+        };
+    }
+
+    spec.clone()
+}
+
 async fn run_command_spec(
     spec: &CommandSpec,
+    use_saved_auth: bool,
     events: &async_channel::Sender<TaskEvent>,
     cancel_slot: &Arc<Mutex<Option<oneshot::Sender<()>>>>,
 ) -> (bool, String) {
@@ -539,19 +610,34 @@ async fn run_command_spec(
         return (false, "Pacman database is locked".to_string());
     }
 
+    let askpass_guard = if use_saved_auth {
+        auth::load_password().and_then(|pwd| auth::EphemeralAskpass::create(&pwd))
+    } else {
+        None
+    };
+
+    let effective = if askpass_guard.is_some() {
+        rewrite_for_sudo_askpass(spec)
+    } else {
+        spec.clone()
+    };
+
     let _ = events
         .send(TaskEvent::LogLine(format!(
             "$ {} {}",
-            spec.program,
-            spec.args.join(" ")
+            effective.program,
+            effective.args.join(" ")
         )))
         .await;
 
-    let mut cmd = Command::new(&spec.program);
-    cmd.args(&spec.args)
+    let mut cmd = Command::new(&effective.program);
+    cmd.args(&effective.args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(ref helper) = askpass_guard {
+        cmd.env("SUDO_ASKPASS", &helper.path);
+    }
     unsafe {
         cmd.pre_exec(|| {
             libc::setpgid(0, 0);

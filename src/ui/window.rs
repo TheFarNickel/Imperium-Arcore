@@ -26,6 +26,7 @@ pub fn build_window(app: &adw::Application) -> adw::ApplicationWindow {
     let (task_runner, task_rx) = TaskRunnerHandle::spawn(runtime().handle());
     task_runner.set_helper_preference(config.borrow().aur_helper);
     task_runner.set_appimage_dir(config.borrow().appimage_dir.clone());
+    task_runner.set_remember_password(config.borrow().remember_password);
 
     let toast_overlay = adw::ToastOverlay::new();
     let on_toast: Rc<dyn Fn(String)> = {
@@ -308,6 +309,7 @@ pub fn build_window(app: &adw::Application) -> adw::ApplicationWindow {
                     search_inner.set_source_filter(updated.default_source.to_source_filter());
                     runner_inner.set_helper_preference(updated.aur_helper);
                     runner_inner.set_appimage_dir(updated.appimage_dir.clone());
+                    runner_inner.set_remember_password(updated.remember_password);
                 }),
                 Rc::clone(&toast_c),
             );

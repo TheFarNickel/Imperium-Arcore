@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -7,7 +7,7 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
-use crate::backend::{flatpak, icons, pacman, runner};
+use crate::backend::{auth, flatpak, icons, pacman, runner};
 use crate::config::{AppConfig, DefaultSource, HelperPreference, ThemeMode};
 use crate::ui::runtime;
 
@@ -274,10 +274,233 @@ pub fn show_settings_dialog(
     storage.add(&cache_row);
     storage.add(&tui_icons_row);
 
+    let security = adw::PreferencesGroup::builder()
+        .title("Security & Authentication")
+        .description("Optional local sudo password caching to skip repeated prompts")
+        .build();
+
+    let initially_saved = config.borrow().remember_password && auth::has_saved_password();
+    let suppress_toggle = Rc::new(Cell::new(false));
+    let auth_row = adw::SwitchRow::builder()
+        .title("Remember Sudo Password (Optional)")
+        .subtitle(if initially_saved {
+            "Enabled — stored locally with chmod 600 (never transmitted)"
+        } else {
+            "Off — ask via Polkit (pkexec) for every privileged action"
+        })
+        .active(initially_saved)
+        .build();
+
+    {
+        let parent_c = parent.clone();
+        let cfg = Rc::clone(&config);
+        let cb = Rc::clone(&on_change);
+        let toast_c = Rc::clone(&on_toast);
+        let suppress = Rc::clone(&suppress_toggle);
+        auth_row.connect_active_notify(move |row| {
+            if suppress.get() {
+                return;
+            }
+            let want_on = row.is_active();
+            if !want_on {
+                auth::clear_password();
+                {
+                    let mut c = cfg.borrow_mut();
+                    c.remember_password = false;
+                    let _ = c.save();
+                }
+                row.set_subtitle("Off — ask via Polkit (pkexec) for every privileged action");
+                cb(&cfg.borrow());
+                toast_c("Wiped saved sudo password".to_string());
+                return;
+            }
+
+            let disclaimer = adw::AlertDialog::builder()
+                .heading("Use at Your Own Risk")
+                .body(
+                    "Before enabling saved sudo authentication, please read carefully:\n\n\
+                     • You must trust Imperium Arcore — this feature is 100% optional and OFF by default.\n\
+                     • We do NOT collect, log, or transmit your password or any personal data anywhere. The project is fully open-source (MIT).\n\
+                     • Your password is stored locally only (~/.config/imperium-arcore/.auth_vault, chmod 600) and passed to sudo through a temporary RAM-only askpass helper.\n\
+                     • Storing a sudo password on disk carries inherent local security risk — use it at your own risk. Disable this switch anytime to securely wipe it.",
+                )
+                .build();
+            disclaimer.add_response("cancel", "Cancel");
+            disclaimer.add_response("accept", "I Trust & Understand — Continue");
+            disclaimer.set_response_appearance("accept", adw::ResponseAppearance::Destructive);
+            disclaimer.set_default_response(Some("cancel"));
+            disclaimer.set_close_response("cancel");
+
+            let row_c = row.clone();
+            let parent_i = parent_c.clone();
+            let cfg_i = Rc::clone(&cfg);
+            let cb_i = Rc::clone(&cb);
+            let toast_i = Rc::clone(&toast_c);
+            let sup_i = Rc::clone(&suppress);
+            disclaimer.connect_response(None, move |_, resp| {
+                if resp != "accept" {
+                    sup_i.set(true);
+                    row_c.set_active(false);
+                    sup_i.set(false);
+                    return;
+                }
+                show_password_entry_dialog(
+                    &parent_i,
+                    row_c.clone(),
+                    Rc::clone(&sup_i),
+                    Rc::clone(&cfg_i),
+                    Rc::clone(&cb_i),
+                    Rc::clone(&toast_i),
+                );
+            });
+            disclaimer.present(Some(&parent_c));
+        });
+    }
+
+    security.add(&auth_row);
+
     page.add(&appearance);
     page.add(&sources);
     page.add(&storage);
+    page.add(&security);
     dialog.add(&page);
+    dialog.present(Some(parent));
+}
+
+fn show_password_entry_dialog(
+    parent: &adw::ApplicationWindow,
+    auth_row: adw::SwitchRow,
+    suppress: Rc<Cell<bool>>,
+    config: Rc<RefCell<AppConfig>>,
+    on_change: Rc<dyn Fn(&AppConfig)>,
+    on_toast: Rc<dyn Fn(String)>,
+) {
+    let dialog = adw::Dialog::builder()
+        .title("Save Sudo Password Locally")
+        .content_width(420)
+        .build();
+
+    let content = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+    content.set_margin_top(16);
+    content.set_margin_bottom(16);
+    content.set_margin_start(18);
+    content.set_margin_end(18);
+
+    let pass_entry = adw::PasswordEntryRow::builder()
+        .title("Sudo Password")
+        .build();
+
+    let status_lbl = gtk4::Label::new(Some(
+        "Your password will be verified with sudo and saved locally (chmod 600).",
+    ));
+    status_lbl.add_css_class("dim-label");
+    status_lbl.set_wrap(true);
+    status_lbl.set_xalign(0.0);
+
+    let group = adw::PreferencesGroup::new();
+    group.add(&pass_entry);
+    content.append(&group);
+    content.append(&status_lbl);
+
+    let btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    btn_row.set_halign(gtk4::Align::End);
+    let cancel_btn = gtk4::Button::with_label("Cancel");
+    cancel_btn.add_css_class("subtle-pill-btn");
+    let save_btn = gtk4::Button::with_label("Verify & Save");
+    save_btn.add_css_class("cyan-action-btn");
+    btn_row.append(&cancel_btn);
+    btn_row.append(&save_btn);
+    content.append(&btn_row);
+
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&adw::HeaderBar::new());
+    toolbar.set_content(Some(&content));
+    dialog.set_child(Some(&toolbar));
+
+    let saved_ok = Rc::new(Cell::new(false));
+    {
+        let auth_r = auth_row.clone();
+        let sup = Rc::clone(&suppress);
+        let ok_flag = Rc::clone(&saved_ok);
+        dialog.connect_closed(move |_| {
+            if !ok_flag.get() {
+                sup.set(true);
+                auth_r.set_active(false);
+                sup.set(false);
+            }
+        });
+    }
+    {
+        let d = dialog.clone();
+        cancel_btn.connect_clicked(move |_| {
+            d.close();
+        });
+    }
+    {
+        let d = dialog.clone();
+        let auth_r = auth_row.clone();
+        let ok_flag = Rc::clone(&saved_ok);
+        let status_c = status_lbl.clone();
+        let pass_c = pass_entry.clone();
+        save_btn.connect_clicked(move |btn| {
+            let pwd = pass_c.text().to_string();
+            if pwd.is_empty() {
+                status_c.set_text("Please enter your sudo password first.");
+                return;
+            }
+            btn.set_sensitive(false);
+            btn.set_label("Verifying...");
+            status_c.set_text("Verifying password with sudo...");
+
+            let (tx, rx) = async_channel::bounded(1);
+            let pwd_check = pwd.clone();
+            runtime().spawn(async move {
+                let valid = auth::verify_sudo_password(&pwd_check).await;
+                let _ = tx.send(valid).await;
+            });
+
+            let btn_c = btn.clone();
+            let d_c = d.clone();
+            let auth_i = auth_r.clone();
+            let ok_i = Rc::clone(&ok_flag);
+            let status_i = status_c.clone();
+            let cfg_i = Rc::clone(&config);
+            let cb_i = Rc::clone(&on_change);
+            let toast_i = Rc::clone(&on_toast);
+            glib::spawn_future_local(async move {
+                if let Ok(valid) = rx.recv().await {
+                    if valid {
+                        match auth::save_password(&pwd) {
+                            Ok(()) => {
+                                ok_i.set(true);
+                                {
+                                    let mut c = cfg_i.borrow_mut();
+                                    c.remember_password = true;
+                                    let _ = c.save();
+                                }
+                                auth_i.set_subtitle(
+                                    "Enabled — stored locally with chmod 600 (never transmitted)",
+                                );
+                                cb_i(&cfg_i.borrow());
+                                toast_i("Saved sudo password locally (chmod 600)".to_string());
+                                d_c.close();
+                            }
+                            Err(err) => {
+                                btn_c.set_sensitive(true);
+                                btn_c.set_label("Verify & Save");
+                                status_i.set_text(&format!("Failed to save password: {err}"));
+                            }
+                        }
+                    } else {
+                        btn_c.set_sensitive(true);
+                        btn_c.set_label("Verify & Save");
+                        status_i.set_text("Incorrect sudo password. Please try again.");
+                    }
+                }
+            });
+        });
+    }
+
     dialog.present(Some(parent));
 }
 

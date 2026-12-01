@@ -1,5 +1,6 @@
 pub mod appimage;
 pub mod aur;
+pub mod auth;
 pub mod featured;
 pub mod flatpak;
 pub mod icons;
