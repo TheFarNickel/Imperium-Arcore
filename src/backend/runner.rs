@@ -79,6 +79,17 @@ pub fn is_pacman_db_locked(lock_path: &Path) -> bool {
     lock_path.exists()
 }
 
+pub fn is_valid_arch_pkg_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.starts_with('-')
+        && id.bytes().all(|b| {
+            b.is_ascii_lowercase()
+                || b.is_ascii_digit()
+                || matches!(b, b'@' | b'.' | b'_' | b'+' | b'-')
+        })
+}
+
 pub fn build_command_spec(task: &TaskKind, helper: HelperKind) -> Option<CommandSpec> {
     let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
 
@@ -115,52 +126,62 @@ pub fn build_command_spec(task: &TaskKind, helper: HelperKind) -> Option<Command
                     }
                 }
                 PackageSource::AppImage => None,
-                PackageSource::Official(_) | PackageSource::ChaoticAur => Some(CommandSpec {
-                    program: "pkexec".into(),
-                    args: s(&["pacman", "-S", "--noconfirm", "--needed", "--", id]),
-                    needs_pacman_lock_check: true,
-                }),
-                PackageSource::Aur => match helper {
-                    HelperKind::Paru => Some(CommandSpec {
-                        program: "paru".into(),
-                        args: s(&[
-                            "-S",
-                            "--noconfirm",
-                            "--sudo",
-                            "pkexec",
-                            "--skipreview",
-                            "--",
-                            id,
-                        ]),
+                PackageSource::Official(_) | PackageSource::ChaoticAur => {
+                    if !is_valid_arch_pkg_id(id) {
+                        return None;
+                    }
+                    Some(CommandSpec {
+                        program: "pkexec".into(),
+                        args: s(&["pacman", "-S", "--noconfirm", "--needed", "--", id]),
                         needs_pacman_lock_check: true,
-                    }),
-                    HelperKind::Yay => Some(CommandSpec {
-                        program: "yay".into(),
-                        args: s(&[
-                            "-S",
-                            "--noconfirm",
-                            "--sudo",
-                            "pkexec",
-                            "--answerdiff",
-                            "None",
-                            "--answerclean",
-                            "None",
-                            "--",
-                            id,
-                        ]),
-                        needs_pacman_lock_check: true,
-                    }),
-                    HelperKind::MakepkgFallback => Some(CommandSpec {
-                        program: "sh".into(),
-                        args: vec![
-                            "-c".into(),
-                            "set -e; tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT; git clone --depth 1 \"https://aur.archlinux.org/$1.git\" \"$tmp/pkg\"; cd \"$tmp/pkg\"; PACMAN_AUTH=pkexec makepkg -si --noconfirm".into(),
-                            "--".into(),
-                            id.clone(),
-                        ],
-                        needs_pacman_lock_check: true,
-                    }),
-                },
+                    })
+                }
+                PackageSource::Aur => {
+                    if !is_valid_arch_pkg_id(id) {
+                        return None;
+                    }
+                    match helper {
+                        HelperKind::Paru => Some(CommandSpec {
+                            program: "paru".into(),
+                            args: s(&[
+                                "-S",
+                                "--noconfirm",
+                                "--sudo",
+                                "pkexec",
+                                "--skipreview",
+                                "--",
+                                id,
+                            ]),
+                            needs_pacman_lock_check: true,
+                        }),
+                        HelperKind::Yay => Some(CommandSpec {
+                            program: "yay".into(),
+                            args: s(&[
+                                "-S",
+                                "--noconfirm",
+                                "--sudo",
+                                "pkexec",
+                                "--answerdiff",
+                                "None",
+                                "--answerclean",
+                                "None",
+                                "--",
+                                id,
+                            ]),
+                            needs_pacman_lock_check: true,
+                        }),
+                        HelperKind::MakepkgFallback => Some(CommandSpec {
+                            program: "sh".into(),
+                            args: vec![
+                                "-c".into(),
+                                "set -e; tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT; git clone --depth 1 \"https://aur.archlinux.org/$1.git\" \"$tmp/pkg\"; cd \"$tmp/pkg\"; PACMAN_AUTH=pkexec makepkg -si --noconfirm".into(),
+                                "--".into(),
+                                id.clone(),
+                            ],
+                            needs_pacman_lock_check: true,
+                        }),
+                    }
+                }
             }
         }
         TaskKind::UpdateAll => match helper {
@@ -226,7 +247,7 @@ pub fn build_command_spec(task: &TaskKind, helper: HelperKind) -> Option<Command
             args: vec![
                 "sh".into(),
                 "-c".into(),
-                "set -e; pacman-key --recv-key 3056513887B78AEB --keyserver keyserver.ubuntu.com; pacman-key --lsign-key 3056513887B78AEB; pacman -U --noconfirm 'https://cdn-mirror.chaotic.cx/chaotic-aur/chaotic-keyring.pkg.tar.zst' 'https://cdn-mirror.chaotic.cx/chaotic-aur/chaotic-mirrorlist.pkg.tar.zst'; if ! grep -q '^\\[chaotic-aur\\]' /etc/pacman.conf; then printf '\\n[chaotic-aur]\\nInclude = /etc/pacman.d/chaotic-mirrorlist\\n' >> /etc/pacman.conf; fi; pacman -Sy".into(),
+                "set -e; (pacman-key --recv-key 3056513887B78AEB --keyserver keyserver.ubuntu.com || pacman-key --recv-key 3056513887B78AEB --keyserver hkps://keys.openpgp.org); pacman-key --lsign-key 3056513887B78AEB; pacman -U --noconfirm 'https://cdn-mirror.chaotic.cx/chaotic-aur/chaotic-keyring.pkg.tar.zst' 'https://cdn-mirror.chaotic.cx/chaotic-aur/chaotic-mirrorlist.pkg.tar.zst'; if ! grep -q '^\\[chaotic-aur\\]' /etc/pacman.conf; then printf '\\n[chaotic-aur]\\nInclude = /etc/pacman.d/chaotic-mirrorlist\\n' >> /etc/pacman.conf; fi; pacman -Syu --noconfirm".into(),
             ],
             needs_pacman_lock_check: true,
         }),
@@ -750,5 +771,57 @@ mod tests {
         let spec2 = build_command_spec(&chaotic, HelperKind::Paru).unwrap();
         assert_eq!(spec2.program, "pkexec");
         assert!(spec2.needs_pacman_lock_check);
+    }
+
+    #[test]
+    fn test_is_valid_arch_pkg_id() {
+        assert!(is_valid_arch_pkg_id("zen-browser-bin"));
+        assert!(is_valid_arch_pkg_id("lib32-gtk4+extra_1.0@test"));
+        assert!(!is_valid_arch_pkg_id("../evil"));
+        assert!(!is_valid_arch_pkg_id("-bad"));
+        assert!(!is_valid_arch_pkg_id("pkg;rm -rf /"));
+        assert!(!is_valid_arch_pkg_id(""));
+    }
+
+    #[test]
+    fn test_rewrite_for_sudo_askpass_all_branches() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let pk = CommandSpec {
+            program: "pkexec".into(),
+            args: s(&["pacman", "-Syu", "--noconfirm"]),
+            needs_pacman_lock_check: true,
+        };
+        let r_pk = rewrite_for_sudo_askpass(&pk);
+        assert_eq!(r_pk.program, "sudo");
+        assert_eq!(r_pk.args, s(&["-A", "pacman", "-Syu", "--noconfirm"]));
+
+        let paru = CommandSpec {
+            program: "paru".into(),
+            args: s(&["-S", "--sudo", "pkexec", "--", "yay"]),
+            needs_pacman_lock_check: true,
+        };
+        let r_paru = rewrite_for_sudo_askpass(&paru);
+        assert_eq!(r_paru.program, "paru");
+        assert_eq!(
+            r_paru.args,
+            s(&["-S", "--sudo", "sudo", "--sudoflags", "-A", "--", "yay"])
+        );
+
+        let sh = CommandSpec {
+            program: "sh".into(),
+            args: s(&["-c", "PACMAN_AUTH=pkexec makepkg -si --noconfirm"]),
+            needs_pacman_lock_check: true,
+        };
+        let r_sh = rewrite_for_sudo_askpass(&sh);
+        assert!(r_sh.args[1].contains("PACMAN_AUTH='sudo -A'"));
+
+        let fp = CommandSpec {
+            program: "flatpak".into(),
+            args: s(&["update", "-y"]),
+            needs_pacman_lock_check: false,
+        };
+        let r_fp = rewrite_for_sudo_askpass(&fp);
+        assert_eq!(r_fp.program, "flatpak");
+        assert_eq!(r_fp.args, s(&["update", "-y"]));
     }
 }

@@ -5,7 +5,7 @@ pub mod state;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
@@ -21,11 +21,12 @@ use crate::backend::aur::AurClient;
 use crate::backend::featured;
 use crate::backend::flatpak;
 use crate::backend::pacman;
+use crate::backend::processes;
 use crate::backend::runner::TaskRunnerHandle;
 use crate::config::LayoutMode;
 use crate::model::{InstalledFilter, PackageSource, SourceFilter, TaskEvent, TaskKind};
 use crate::tui::icons::TuiIconCache;
-use crate::tui::state::{ActiveTab, BackendMsg, InputMode, TuiState};
+use crate::tui::state::{ActiveTab, BackendMsg, ConfirmAction, InputMode, TuiSourceFilter, TuiState};
 
 pub fn run_tui() -> io::Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -65,14 +66,35 @@ fn run_event_loop(
     let mut state = TuiState::new();
     runner.set_helper_preference(state.config.aur_helper);
     runner.set_appimage_dir(state.config.appimage_dir.clone());
+    runner.set_remember_password(state.config.remember_password);
     let mut icon_cache = TuiIconCache::new();
 
     spawn_featured_page(rt, &aur, &msg_tx, &mut state, true);
     spawn_installed_load(rt, &msg_tx, &mut state);
     state.appimages = appimage::list_installed_appimages();
     spawn_updates_load(rt, &aur, &msg_tx, &mut state);
+    spawn_processes_load(rt, &msg_tx);
+    spawn_chaotic_check(rt, &msg_tx);
+
+    let mut last_proc_poll = Instant::now();
+    let mut last_tick = Instant::now();
 
     loop {
+        if last_tick.elapsed() >= Duration::from_millis(120) {
+            state.tick = state.tick.wrapping_add(1);
+            last_tick = Instant::now();
+        }
+
+        let proc_interval = if state.tab == ActiveTab::Processes {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(5)
+        };
+        if last_proc_poll.elapsed() >= proc_interval {
+            spawn_processes_load(rt, &msg_tx);
+            last_proc_poll = Instant::now();
+        }
+
         while let Ok(msg) = msg_rx.try_recv() {
             handle_backend_msg(msg, &mut state, &mut icon_cache, rt, &aur, &msg_tx);
         }
@@ -81,10 +103,14 @@ fn run_event_loop(
             let finished = matches!(ev, TaskEvent::Finished { .. });
             state.apply_task_event(&ev);
             if finished {
+                featured::clear_page_cache();
+                spawn_chaotic_check(rt, &msg_tx);
                 spawn_installed_load(rt, &msg_tx, &mut state);
                 state.appimages = appimage::list_installed_appimages();
                 spawn_updates_load(rt, &aur, &msg_tx, &mut state);
-                if let Some(summary) = state.selected_summary() {
+                if state.tab == ActiveTab::Explore && state.in_discovery_mode {
+                    spawn_featured_page(rt, &aur, &msg_tx, &mut state, true);
+                } else if let Some(summary) = state.selected_summary() {
                     spawn_detail_load(rt, &aur, &msg_tx, &mut state, summary);
                 }
             }
@@ -151,7 +177,7 @@ fn handle_backend_msg(
                     state.search_items.push(pkg);
                 }
             }
-            if was_empty && !state.search_items.is_empty() && state.tab == ActiveTab::Search {
+            if was_empty && !state.search_items.is_empty() && state.tab == ActiveTab::Explore {
                 state.search_selected = 0;
                 if let Some(summary) = state.selected_summary() {
                     spawn_detail_load(rt, aur, msg_tx, state, summary);
@@ -172,7 +198,7 @@ fn handle_backend_msg(
             }
             state.search_items = pkgs;
             state.search_selected = 0;
-            if state.tab == ActiveTab::Search {
+            if state.tab == ActiveTab::Explore {
                 if let Some(summary) = state.selected_summary() {
                     spawn_detail_load(rt, aur, msg_tx, state, summary);
                 } else {
@@ -183,12 +209,14 @@ fn handle_backend_msg(
         BackendMsg::InstalledLoaded {
             gen_id,
             pkgs,
+            explicit_set,
             error,
         } => {
             if state.installed_gen != gen_id {
                 return;
             }
             state.loading_installed = false;
+            state.explicit_packages = explicit_set;
             if let Some(e) = error {
                 state.status_notice = Some(e);
             } else {
@@ -231,6 +259,13 @@ fn handle_backend_msg(
                 state.updates_selected = state.updates.len().saturating_sub(1);
             }
         }
+        BackendMsg::ProcessesLoaded { snapshot } => {
+            state.system_snapshot = Some(snapshot);
+            let len = state.visible_processes().len();
+            if state.processes_selected >= len {
+                state.processes_selected = len.saturating_sub(1);
+            }
+        }
         BackendMsg::DetailLoaded { gen_id, result } => {
             if state.detail_gen != gen_id {
                 return;
@@ -254,9 +289,17 @@ fn handle_backend_msg(
             state.loading_pkgbuild = false;
             match result {
                 Ok(text) => state.pkgbuild_text = Some(text),
-                Err(e) => {
-                    state.pkgbuild_text = Some(format!("Failed to fetch PKGBUILD: {e}"));
-                }
+                Err(e) => state.pkgbuild_text = Some(format!("Failed to load PKGBUILD: {e}")),
+            }
+        }
+        BackendMsg::ChaoticStatus { enabled } => {
+            state.chaotic_enabled = enabled;
+        }
+        BackendMsg::OrphansLoaded { packages } => {
+            if packages.is_empty() {
+                state.status_notice = Some("No orphaned packages found — system is clean.".into());
+            } else {
+                state.confirm_modal = Some(ConfirmAction::CleanOrphans { packages });
             }
         }
         BackendMsg::IconFetched { pkg_id, path } => {
@@ -280,17 +323,29 @@ fn handle_key(
         return true;
     }
 
-    state.status_notice = None;
+    if let Some(action) = state.confirm_modal.clone() {
+        return handle_confirm_key(key, action, state, runner, rt, msg_tx);
+    }
+
+    if state.show_help {
+        if matches!(
+            key.code,
+            KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter
+        ) {
+            state.show_help = false;
+        }
+        return false;
+    }
 
     if state.show_settings {
         match key.code {
-            KeyCode::Esc | KeyCode::Char('o') => {
+            KeyCode::Esc | KeyCode::Char('o') | KeyCode::Char('q') => {
                 state.show_settings = false;
             }
-            KeyCode::Char('j') | KeyCode::Down => {
+            KeyCode::Down | KeyCode::Char('j') => {
                 state.settings_selected = (state.settings_selected + 1) % 5;
             }
-            KeyCode::Char('k') | KeyCode::Up => {
+            KeyCode::Up | KeyCode::Char('k') => {
                 state.settings_selected = if state.settings_selected == 0 {
                     4
                 } else {
@@ -298,9 +353,12 @@ fn handle_key(
                 };
             }
             KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Right | KeyCode::Left => {
-                state.cycle_selected_setting();
-                let _ = state.config.save();
+                if let Some(notice) = state.cycle_selected_setting() {
+                    state.status_notice = Some(notice);
+                }
                 runner.set_helper_preference(state.config.aur_helper);
+                runner.set_remember_password(state.config.remember_password);
+                let _ = state.config.save();
             }
             _ => {}
         }
@@ -313,57 +371,47 @@ fn handle_key(
                 state.input_mode = InputMode::Normal;
                 state.add_appimage_input.clear();
             }
+            KeyCode::Enter => {
+                let raw = state.add_appimage_input.trim().to_string();
+                state.input_mode = InputMode::Normal;
+                state.add_appimage_input.clear();
+                if !raw.is_empty() {
+                    if appimage::normalize_github_repo(&raw).is_some()
+                        && !PathBuf::from(&raw).exists()
+                    {
+                        runner.enqueue(TaskKind::DownloadAppImageGitHub { repo: raw });
+                    } else {
+                        let tx = msg_tx.clone();
+                        let dest = PathBuf::from(state.config.appimage_dir.clone());
+                        rt.spawn(async move {
+                            let p = PathBuf::from(&raw);
+                            match appimage::import_local_appimage(&p, &dest, None, None, None, None)
+                                .await
+                            {
+                                Ok(entry) => {
+                                    let _ = tx.send(BackendMsg::AppImagesLoaded {
+                                        pkgs: appimage::list_installed_appimages(),
+                                    });
+                                    let _ = tx.send(BackendMsg::Notice(format!(
+                                        "Integrated AppImage {}",
+                                        entry.name
+                                    )));
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(BackendMsg::Notice(format!(
+                                        "AppImage import failed: {e}"
+                                    )));
+                                }
+                            }
+                        });
+                    }
+                }
+            }
             KeyCode::Backspace => {
                 state.add_appimage_input.pop();
             }
             KeyCode::Char(c) => {
                 state.add_appimage_input.push(c);
-            }
-            KeyCode::Enter => {
-                let raw = state.add_appimage_input.trim().to_string();
-                state.add_appimage_input.clear();
-                state.input_mode = InputMode::Normal;
-                if raw.is_empty() {
-                    return false;
-                }
-                let expanded = if let Some(rest) = raw.strip_prefix("~/") {
-                    std::env::var_os("HOME")
-                        .map(|h| PathBuf::from(h).join(rest))
-                        .unwrap_or_else(|| PathBuf::from(&raw))
-                } else {
-                    PathBuf::from(&raw)
-                };
-
-                if expanded.is_file() {
-                    let dest_dir = PathBuf::from(state.config.appimage_dir.clone());
-                    let tx = msg_tx.clone();
-                    state.status_notice = Some("Importing local AppImage...".into());
-                    rt.spawn(async move {
-                        match appimage::import_local_appimage(
-                            &expanded, &dest_dir, None, None, None, None,
-                        )
-                        .await
-                        {
-                            Ok(entry) => {
-                                let _ = tx.send(BackendMsg::AppImagesLoaded {
-                                    pkgs: appimage::list_installed_appimages(),
-                                });
-                                let _ = tx.send(BackendMsg::Notice(format!(
-                                    "Integrated AppImage: {}",
-                                    entry.name
-                                )));
-                            }
-                            Err(e) => {
-                                let _ = tx.send(BackendMsg::Notice(format!("Import failed: {e}")));
-                            }
-                        }
-                    });
-                } else if let Some(repo) = appimage::normalize_github_repo(&raw) {
-                    runner.enqueue(TaskKind::DownloadAppImageGitHub { repo });
-                } else {
-                    state.status_notice =
-                        Some("Provide an existing .AppImage path or GitHub owner/repo".into());
-                }
             }
             _ => {}
         }
@@ -377,27 +425,51 @@ fn handle_key(
             }
             KeyCode::Enter => {
                 state.input_mode = InputMode::Normal;
-                if state.tab == ActiveTab::Search {
-                    trigger_search_or_featured(rt, aur, msg_tx, state);
+                match state.tab {
+                    ActiveTab::Explore => {
+                        if state.search_query.trim().is_empty() {
+                            spawn_featured_page(rt, aur, msg_tx, state, true);
+                        } else {
+                            spawn_search(rt, aur, msg_tx, state);
+                        }
+                    }
+                    ActiveTab::Installed => {
+                        state.apply_installed_text_filter();
+                        if let Some(summary) = state.selected_summary() {
+                            spawn_detail_load(rt, aur, msg_tx, state, summary);
+                        }
+                    }
+                    ActiveTab::Processes => {
+                        state.processes_selected = 0;
+                    }
+                    _ => {}
                 }
             }
             KeyCode::Backspace => match state.tab {
-                ActiveTab::Search => {
+                ActiveTab::Explore => {
                     state.search_query.pop();
                 }
                 ActiveTab::Installed => {
                     state.installed_filter_text.pop();
                     state.apply_installed_text_filter();
                 }
+                ActiveTab::Processes => {
+                    state.process_filter_text.pop();
+                    state.processes_selected = 0;
+                }
                 _ => {}
             },
             KeyCode::Char(c) => match state.tab {
-                ActiveTab::Search => {
+                ActiveTab::Explore => {
                     state.search_query.push(c);
                 }
                 ActiveTab::Installed => {
                     state.installed_filter_text.push(c);
                     state.apply_installed_text_filter();
+                }
+                ActiveTab::Processes => {
+                    state.process_filter_text.push(c);
+                    state.processes_selected = 0;
                 }
                 _ => {}
             },
@@ -408,20 +480,26 @@ fn handle_key(
 
     match key.code {
         KeyCode::Char('q') => return true,
+        KeyCode::Char('?') => {
+            state.show_help = true;
+        }
         KeyCode::Char('1') => {
-            state.tab = ActiveTab::Search;
+            state.tab = ActiveTab::Explore;
+            state.show_pkgbuild = false;
             if let Some(summary) = state.selected_summary() {
                 spawn_detail_load(rt, aur, msg_tx, state, summary);
             }
         }
         KeyCode::Char('2') => {
             state.tab = ActiveTab::Installed;
+            state.show_pkgbuild = false;
             if let Some(summary) = state.selected_summary() {
                 spawn_detail_load(rt, aur, msg_tx, state, summary);
             }
         }
         KeyCode::Char('3') => {
             state.tab = ActiveTab::AppImages;
+            state.show_pkgbuild = false;
             state.appimages = appimage::list_installed_appimages();
             if let Some(summary) = state.selected_summary() {
                 spawn_detail_load(rt, aur, msg_tx, state, summary);
@@ -430,186 +508,324 @@ fn handle_key(
             }
         }
         KeyCode::Char('4') => {
+            state.tab = ActiveTab::Processes;
+            state.show_pkgbuild = false;
+            spawn_processes_load(rt, msg_tx);
+        }
+        KeyCode::Char('5') => {
             state.tab = ActiveTab::Updates;
+            state.show_pkgbuild = false;
         }
         KeyCode::Char('/') => {
-            if matches!(state.tab, ActiveTab::Search | ActiveTab::Installed) {
+            if matches!(
+                state.tab,
+                ActiveTab::Explore | ActiveTab::Installed | ActiveTab::Processes
+            ) {
                 state.input_mode = InputMode::Editing;
             }
         }
-        KeyCode::Char('a') => {
-            state.input_mode = InputMode::AddAppImage;
-            state.add_appimage_input.clear();
-        }
-        KeyCode::Char('j') | KeyCode::Down => {
-            if state.move_selection(1) {
-                on_selection_changed(rt, aur, msg_tx, state);
+        KeyCode::Esc => {
+            if state.show_pkgbuild {
+                state.show_pkgbuild = false;
+            } else if state.tab == ActiveTab::Explore && !state.search_query.is_empty() {
+                state.search_query.clear();
+                spawn_featured_page(rt, aur, msg_tx, state, true);
+            } else if state.tab == ActiveTab::Installed && !state.installed_filter_text.is_empty() {
+                state.installed_filter_text.clear();
+                state.apply_installed_text_filter();
+            } else if state.tab == ActiveTab::Processes && !state.process_filter_text.is_empty() {
+                state.process_filter_text.clear();
+                state.processes_selected = 0;
             }
         }
-        KeyCode::Char('k') | KeyCode::Up => {
-            if state.move_selection(-1) {
-                on_selection_changed(rt, aur, msg_tx, state);
+        KeyCode::Down | KeyCode::Char('j') => {
+            if state.move_selection(1) {
+                state.show_pkgbuild = false;
+                if let Some(summary) = state.selected_summary() {
+                    spawn_detail_load(rt, aur, msg_tx, state, summary);
+                }
+                if state.should_load_more_discovery() {
+                    spawn_featured_page(rt, aur, msg_tx, state, false);
+                }
+            }
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            if state.tab == ActiveTab::Processes && key.code == KeyCode::Char('k') {
+                if let Some(proc_info) = state.visible_processes().get(state.processes_selected) {
+                    let pid = proc_info.pid;
+                    let name = proc_info.name.clone();
+                    match processes::terminate_process(pid, false) {
+                        Ok(()) => {
+                            state.status_notice = Some(format!("Sent SIGTERM to {name} (PID {pid})"));
+                            spawn_processes_load(rt, msg_tx);
+                        }
+                        Err(e) => {
+                            state.status_notice = Some(format!("Stop failed: {e}"));
+                        }
+                    }
+                }
+            } else if state.move_selection(-1) {
+                state.show_pkgbuild = false;
+                if let Some(summary) = state.selected_summary() {
+                    spawn_detail_load(rt, aur, msg_tx, state, summary);
+                }
+            }
+        }
+        KeyCode::Char('K') => {
+            if state.tab == ActiveTab::Processes {
+                if let Some(proc_info) = state.visible_processes().get(state.processes_selected) {
+                    state.confirm_modal = Some(ConfirmAction::ForceKillProcess {
+                        pid: proc_info.pid,
+                        name: proc_info.name.clone(),
+                    });
+                }
             }
         }
         KeyCode::PageDown => {
             if state.move_selection(10) {
-                on_selection_changed(rt, aur, msg_tx, state);
+                state.show_pkgbuild = false;
+                if let Some(summary) = state.selected_summary() {
+                    spawn_detail_load(rt, aur, msg_tx, state, summary);
+                }
+                if state.should_load_more_discovery() {
+                    spawn_featured_page(rt, aur, msg_tx, state, false);
+                }
             }
         }
         KeyCode::PageUp => {
             if state.move_selection(-10) {
-                on_selection_changed(rt, aur, msg_tx, state);
+                state.show_pkgbuild = false;
+                if let Some(summary) = state.selected_summary() {
+                    spawn_detail_load(rt, aur, msg_tx, state, summary);
+                }
             }
         }
         KeyCode::Char('J') => {
             state.detail_scroll = state.detail_scroll.saturating_add(3);
         }
-        KeyCode::Char('K') => {
+        KeyCode::Char('H') => {
             state.detail_scroll = state.detail_scroll.saturating_sub(3);
         }
-        KeyCode::Char('s') => match state.tab {
-            ActiveTab::Search => {
+        KeyCode::Char('f') => match state.tab {
+            ActiveTab::Explore => {
                 state.cycle_source_filter();
-                trigger_search_or_featured(rt, aur, msg_tx, state);
+                if state.in_discovery_mode {
+                    spawn_featured_page(rt, aur, msg_tx, state, true);
+                } else {
+                    spawn_search(rt, aur, msg_tx, state);
+                }
             }
             ActiveTab::Installed => {
                 state.cycle_installed_filter();
                 spawn_installed_load(rt, msg_tx, state);
             }
+            ActiveTab::Processes => {
+                state.processes_apps_only = !state.processes_apps_only;
+                state.processes_selected = 0;
+            }
             _ => {}
         },
         KeyCode::Tab => {
-            if state.tab == ActiveTab::Search {
-                state.search_query.clear();
+            if state.tab == ActiveTab::Explore && state.in_discovery_mode {
                 state.next_category();
                 spawn_featured_page(rt, aur, msg_tx, state, true);
             }
         }
         KeyCode::BackTab => {
-            if state.tab == ActiveTab::Search {
-                state.search_query.clear();
+            if state.tab == ActiveTab::Explore && state.in_discovery_mode {
                 state.prev_category();
                 spawn_featured_page(rt, aur, msg_tx, state, true);
             }
         }
-        KeyCode::Char('x') => {
-            if let Some(ref detail) = state.detail {
-                if detail.can_launch {
-                    let src = detail.summary.source.clone();
-                    let id = detail.summary.id.clone();
-                    let ai = detail.appimage.clone();
-                    let tx = msg_tx.clone();
-                    rt.spawn(async move {
-                        let res = match src {
-                            PackageSource::AppImage => {
-                                if let Some(e) = ai {
-                                    appimage::launch_appimage(&e)
-                                } else {
-                                    Ok(())
-                                }
-                            }
-                            PackageSource::Flatpak(_) => flatpak::launch_flatpak(&id),
-                            _ => pacman::launch_package(&id).await,
-                        };
-                        if let Err(e) = res {
-                            let _ = tx.send(BackendMsg::Notice(format!("Launch failed: {e}")));
-                        }
-                    });
-                    state.status_notice = Some(format!("Launching {}...", detail.summary.name));
+        KeyCode::Char('e') => {
+            if state.tab == ActiveTab::Explore
+                && state.source_filter == TuiSourceFilter::ChaoticAur
+                && !state.chaotic_enabled
+            {
+                state.confirm_modal = Some(ConfirmAction::EnableChaoticAur);
+            }
+        }
+        KeyCode::Char('m') => {
+            if state.tab == ActiveTab::Installed {
+                if let Some(summary) = state.selected_summary() {
+                    if summary.source.is_pacman_repo() || summary.source.is_aur() {
+                        let currently_explicit = state.explicit_packages.contains(&summary.id);
+                        runner.enqueue(TaskKind::SetInstallReason {
+                            id: summary.id,
+                            as_explicit: !currently_explicit,
+                        });
+                    }
                 }
+            }
+        }
+        KeyCode::Char('c') => {
+            if state.tab == ActiveTab::Installed {
+                let tx = msg_tx.clone();
+                rt.spawn(async move {
+                    let packages = pacman::list_orphan_packages().await;
+                    let _ = tx.send(BackendMsg::OrphansLoaded { packages });
+                });
+            }
+        }
+        KeyCode::Char('C') => {
+            if state.tab == ActiveTab::Installed {
+                state.confirm_modal = Some(ConfirmAction::ClearCache);
+            }
+        }
+        KeyCode::Char('a') => {
+            if matches!(state.tab, ActiveTab::AppImages | ActiveTab::Explore) {
+                state.input_mode = InputMode::AddAppImage;
+                state.add_appimage_input.clear();
             }
         }
         KeyCode::Char('i') => {
-            if let Some(ref detail) = state.detail {
-                if detail.summary.installed {
-                    runner.enqueue(TaskKind::Remove {
-                        id: detail.summary.id.clone(),
-                        name: detail.summary.name.clone(),
-                        source: detail.summary.source.clone(),
-                    });
-                } else {
-                    runner.enqueue(TaskKind::Install {
-                        id: detail.summary.id.clone(),
-                        name: detail.summary.name.clone(),
-                        source: detail.summary.source.clone(),
-                    });
-                }
-            }
-        }
-        KeyCode::Char('u') => {
-            if state.tab == ActiveTab::Updates {
-                if let Some(item) = state.updates.get(state.updates_selected) {
-                    if item.source.is_appimage() {
-                        runner.enqueue(TaskKind::UpdateAppImage {
-                            id: item.id.clone(),
-                            name: item.name.clone(),
-                        });
+            if let Some(summary) = state.selected_summary() {
+                if !summary.installed {
+                    if summary.source == PackageSource::AppImage {
+                        if let Some(cat) = appimage::catalog_items()
+                            .iter()
+                            .find(|c| c.id == summary.id)
+                        {
+                            runner.enqueue(TaskKind::DownloadAppImageGitHub {
+                                repo: cat.repo.to_string(),
+                            });
+                        }
                     } else {
-                        runner.enqueue(TaskKind::UpdatePackage {
-                            id: item.id.clone(),
-                            name: item.name.clone(),
-                            source: item.source.clone(),
+                        runner.enqueue(TaskKind::Install {
+                            id: summary.id,
+                            name: summary.name,
+                            source: summary.source,
                         });
                     }
                 }
-            } else if let Some(ref detail) = state.detail {
-                if detail.summary.source.is_appimage() {
-                    runner.enqueue(TaskKind::UpdateAppImage {
-                        id: detail.summary.id.clone(),
-                        name: detail.summary.name.clone(),
-                    });
-                } else if detail.summary.installed {
-                    runner.enqueue(TaskKind::UpdatePackage {
-                        id: detail.summary.id.clone(),
-                        name: detail.summary.name.clone(),
-                        source: detail.summary.source.clone(),
-                    });
-                }
             }
         }
-        KeyCode::Char('U') => {
-            runner.enqueue(TaskKind::UpdateAll);
-        }
-        KeyCode::Char('r') => match state.tab {
-            ActiveTab::Search => trigger_search_or_featured(rt, aur, msg_tx, state),
-            ActiveTab::Installed => spawn_installed_load(rt, msg_tx, state),
-            ActiveTab::AppImages => {
-                state.appimages = appimage::list_installed_appimages();
-            }
-            ActiveTab::Updates => spawn_updates_load(rt, aur, msg_tx, state),
-        },
-        KeyCode::Char('p') => {
-            if let Some(ref detail) = state.detail {
-                if detail.summary.source.is_aur() {
-                    state.show_pkgbuild = !state.show_pkgbuild;
-                    state.detail_scroll = 0;
-                    if state.show_pkgbuild && state.pkgbuild_text.is_none() {
-                        let base = detail
-                            .package_base
-                            .clone()
-                            .unwrap_or_else(|| detail.summary.id.clone());
-                        spawn_pkgbuild_load(rt, aur, msg_tx, state, base);
-                    }
-                } else {
-                    state.status_notice = Some("PKGBUILD preview is only for AUR packages".into());
+        KeyCode::Char('d') => {
+            if let Some(summary) = state.selected_summary() {
+                if summary.installed {
+                    state.confirm_modal = Some(ConfirmAction::Uninstall {
+                        id: summary.id,
+                        name: summary.name,
+                        source: summary.source,
+                        step: 1,
+                    });
                 }
             }
         }
         KeyCode::Char('l') => {
+            if let Some(detail) = state.detail.clone() {
+                let tx = msg_tx.clone();
+                rt.spawn(async move {
+                    let res = match detail.summary.source {
+                        PackageSource::AppImage => {
+                            if let Some(ref entry) = detail.appimage {
+                                appimage::launch_appimage(entry)
+                            } else {
+                                Err(crate::model::StoreError::NotFound(detail.summary.id))
+                            }
+                        }
+                        PackageSource::Flatpak(_) => flatpak::launch_flatpak(&detail.summary.id),
+                        _ => pacman::launch_package(&detail.summary.id).await,
+                    };
+                    if let Err(e) = res {
+                        let _ = tx.send(BackendMsg::Notice(format!("Launch failed: {e}")));
+                    } else {
+                        let _ = tx.send(BackendMsg::Notice(format!(
+                            "Launched {}",
+                            detail.summary.name
+                        )));
+                    }
+                });
+            }
+        }
+        KeyCode::Char('p') => {
+            if let Some(detail) = state.detail.clone() {
+                if detail.summary.source.is_aur() {
+                    if state.show_pkgbuild {
+                        state.show_pkgbuild = false;
+                    } else {
+                        state.show_pkgbuild = true;
+                        state.loading_pkgbuild = true;
+                        state.pkgbuild_text = None;
+                        let gen_id = state.detail_gen;
+                        let pkgbase = detail
+                            .package_base
+                            .unwrap_or_else(|| detail.summary.id.clone());
+                        let aur_c = Arc::clone(aur);
+                        let tx = msg_tx.clone();
+                        rt.spawn(async move {
+                            let res = aur_c
+                                .fetch_pkgbuild(&pkgbase)
+                                .await
+                                .map_err(|e| e.to_string());
+                            let _ = tx.send(BackendMsg::PkgbuildLoaded { gen_id, result: res });
+                        });
+                    }
+                }
+            }
+        }
+        KeyCode::Char('u') => match state.tab {
+            ActiveTab::Updates => {
+                if let Some(item) = state.updates.get(state.updates_selected).cloned() {
+                    if item.source == PackageSource::AppImage {
+                        runner.enqueue(TaskKind::UpdateAppImage {
+                            id: item.id,
+                            name: item.name,
+                        });
+                    } else {
+                        runner.enqueue(TaskKind::UpdatePackage {
+                            id: item.id,
+                            name: item.name,
+                            source: item.source,
+                        });
+                    }
+                }
+            }
+            ActiveTab::AppImages => {
+                if let Some(summary) = state.selected_summary() {
+                    runner.enqueue(TaskKind::UpdateAppImage {
+                        id: summary.id,
+                        name: summary.name,
+                    });
+                }
+            }
+            _ => {}
+        },
+        KeyCode::Char('U') => {
+            runner.enqueue(TaskKind::UpdateAll);
+        }
+        KeyCode::Char('r') => match state.tab {
+            ActiveTab::Installed => spawn_installed_load(rt, msg_tx, state),
+            ActiveTab::AppImages => {
+                state.appimages = appimage::list_installed_appimages();
+                if let Some(summary) = state.selected_summary() {
+                    spawn_detail_load(rt, aur, msg_tx, state, summary);
+                }
+            }
+            ActiveTab::Processes => spawn_processes_load(rt, msg_tx),
+            ActiveTab::Updates => spawn_updates_load(rt, aur, msg_tx, state),
+            ActiveTab::Explore => {
+                if state.in_discovery_mode {
+                    spawn_featured_page(rt, aur, msg_tx, state, true);
+                } else {
+                    spawn_search(rt, aur, msg_tx, state);
+                }
+            }
+        },
+        KeyCode::Char('g') => {
             state.show_logs = !state.show_logs;
         }
-        KeyCode::Char('o') => {
-            state.show_settings = !state.show_settings;
+        KeyCode::Char('x') => {
+            runner.cancel_current();
         }
         KeyCode::Char('b') => {
             if state.config.layout == LayoutMode::Sidebar {
                 state.show_sidebar = !state.show_sidebar;
             }
         }
-        KeyCode::Char('c') => {
-            if state.task_running {
-                runner.cancel_current();
-            }
+        KeyCode::Char('o') => {
+            state.show_settings = true;
+            state.settings_selected = 0;
         }
         _ => {}
     }
@@ -617,92 +833,66 @@ fn handle_key(
     false
 }
 
-fn on_selection_changed(
-    rt: &tokio::runtime::Handle,
-    aur: &Arc<AurClient>,
-    msg_tx: &mpsc::UnboundedSender<BackendMsg>,
+fn handle_confirm_key(
+    key: KeyEvent,
+    action: ConfirmAction,
     state: &mut TuiState,
-) {
-    if state.should_load_more_discovery() {
-        spawn_featured_page(rt, aur, msg_tx, state, false);
-    }
-    if let Some(summary) = state.selected_summary() {
-        spawn_detail_load(rt, aur, msg_tx, state, summary);
-    }
-}
-
-fn trigger_search_or_featured(
+    runner: &TaskRunnerHandle,
     rt: &tokio::runtime::Handle,
-    aur: &Arc<AurClient>,
     msg_tx: &mpsc::UnboundedSender<BackendMsg>,
-    state: &mut TuiState,
-) {
-    let query = state.search_query.trim().to_string();
-    if query.is_empty() {
-        spawn_featured_page(rt, aur, msg_tx, state, true);
-        return;
-    }
-
-    state.in_discovery_mode = false;
-    state.loading_search = true;
-    state.loading_more = false;
-    state.search_gen = state.search_gen.wrapping_add(1);
-    let gen_id = state.search_gen;
-    let filter = state.source_filter;
-
-    let aur_c = Arc::clone(aur);
-    let tx = msg_tx.clone();
-    rt.spawn(async move {
-        let installed_map = pacman::installed_versions_map().await.unwrap_or_default();
-        let (official_res, aur_res, flatpak_res) = tokio::join!(
-            async {
-                if matches!(filter, SourceFilter::All | SourceFilter::Official) {
-                    pacman::search_official(&query).await
+) -> bool {
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+            state.confirm_modal = None;
+        }
+        KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => match action {
+            ConfirmAction::Uninstall {
+                id,
+                name,
+                source,
+                step,
+            } => {
+                if step < 3 {
+                    state.confirm_modal = Some(ConfirmAction::Uninstall {
+                        id,
+                        name,
+                        source,
+                        step: step + 1,
+                    });
                 } else {
-                    Ok(Vec::new())
-                }
-            },
-            async {
-                if matches!(filter, SourceFilter::All | SourceFilter::Aur) {
-                    aur_c.search_aur(&query, &installed_map).await
-                } else {
-                    Ok(Vec::new())
-                }
-            },
-            async {
-                if matches!(filter, SourceFilter::All | SourceFilter::Flatpak) {
-                    flatpak::search_flatpak(&query, 40).await
-                } else {
-                    Ok(Vec::new())
+                    state.confirm_modal = None;
+                    state.status_notice = Some(format!("Fair, uninstalling {name}..."));
+                    runner.enqueue(TaskKind::Remove { id, name, source });
                 }
             }
-        );
-
-        let mut combined = Vec::new();
-        let mut warning = None;
-        match official_res {
-            Ok(pkgs) => combined.extend(pkgs.into_iter().take(120)),
-            Err(e) => warning = Some(format!("Official error: {e}")),
-        }
-        match aur_res {
-            Ok(pkgs) => combined.extend(pkgs.into_iter().take(120)),
-            Err(e) => {
-                let msg = format!("AUR unavailable: {e}");
-                warning = Some(match warning {
-                    Some(prev) => format!("{prev}; {msg}"),
-                    None => msg,
-                });
+            ConfirmAction::EnableChaoticAur => {
+                state.confirm_modal = None;
+                runner.enqueue(TaskKind::EnableChaoticAur);
             }
-        }
-        if let Ok(pkgs) = flatpak_res {
-            combined.extend(pkgs);
-        }
-        let _ = tx.send(BackendMsg::SearchResults {
-            gen_id,
-            pkgs: combined,
-            warning,
-        });
-    });
+            ConfirmAction::CleanOrphans { packages } => {
+                state.confirm_modal = None;
+                runner.enqueue(TaskKind::CleanOrphans { packages });
+            }
+            ConfirmAction::ClearCache => {
+                state.confirm_modal = None;
+                runner.enqueue(TaskKind::ClearPackageCache);
+            }
+            ConfirmAction::ForceKillProcess { pid, name } => {
+                state.confirm_modal = None;
+                match processes::terminate_process(pid, true) {
+                    Ok(()) => {
+                        state.status_notice = Some(format!("Force killed {name} (PID {pid})"));
+                        spawn_processes_load(rt, msg_tx);
+                    }
+                    Err(e) => {
+                        state.status_notice = Some(format!("Force kill failed: {e}"));
+                    }
+                }
+            }
+        },
+        _ => {}
+    }
+    false
 }
 
 fn spawn_featured_page(
@@ -713,31 +903,57 @@ fn spawn_featured_page(
     reset: bool,
 ) {
     if reset {
+        state.search_gen = state.search_gen.wrapping_add(1);
         state.in_discovery_mode = true;
         state.featured_page = 0;
         state.has_more = true;
-        state.loading_search = true;
-        state.loading_more = false;
         state.search_items.clear();
         state.seen_keys.clear();
         state.search_selected = 0;
-        state.search_gen = state.search_gen.wrapping_add(1);
-    } else if state.loading_more || !state.has_more {
-        return;
+        state.loading_search = true;
+        state.loading_more = false;
+    } else {
+        state.loading_more = true;
     }
 
-    state.loading_more = true;
     let gen_id = state.search_gen;
     let page = state.featured_page;
     let filter = state.source_filter;
     let category = state.current_category();
     let seen = state.seen_keys.clone();
-
     let aur_c = Arc::clone(aur);
     let tx = msg_tx.clone();
+
     rt.spawn(async move {
-        let (pkgs, warning, has_more) =
-            featured::load_featured_page(&aur_c, filter, category, page, &seen).await;
+        let (pkgs, warning, has_more) = match filter {
+            TuiSourceFilter::ChaoticAur => {
+                if !pacman::has_chaotic_aur().await {
+                    (Vec::new(), None, false)
+                } else {
+                    match pacman::list_chaotic_page(page, 24).await {
+                        Ok((items, more)) => (items, None, more),
+                        Err(e) => (Vec::new(), Some(e.to_string()), false),
+                    }
+                }
+            }
+            TuiSourceFilter::AppImage => {
+                let items = if page == 0 {
+                    appimage::catalog_summaries(None)
+                } else {
+                    Vec::new()
+                };
+                (items, None, false)
+            }
+            other => {
+                let sf = match other {
+                    TuiSourceFilter::Official => SourceFilter::Official,
+                    TuiSourceFilter::Aur => SourceFilter::Aur,
+                    TuiSourceFilter::Flatpak => SourceFilter::Flatpak,
+                    _ => SourceFilter::All,
+                };
+                featured::load_featured_page(&aur_c, sf, category, page, &seen).await
+            }
+        };
         let _ = tx.send(BackendMsg::FeaturedPage {
             gen_id,
             page,
@@ -748,50 +964,171 @@ fn spawn_featured_page(
     });
 }
 
+fn spawn_search(
+    rt: &tokio::runtime::Handle,
+    aur: &Arc<AurClient>,
+    msg_tx: &mpsc::UnboundedSender<BackendMsg>,
+    state: &mut TuiState,
+) {
+    state.search_gen = state.search_gen.wrapping_add(1);
+    state.in_discovery_mode = false;
+    state.loading_search = true;
+    state.loading_more = false;
+    state.has_more = false;
+    state.search_items.clear();
+    state.search_selected = 0;
+
+    let gen_id = state.search_gen;
+    let query = state.search_query.trim().to_string();
+    let filter = state.source_filter;
+    let aur_c = Arc::clone(aur);
+    let tx = msg_tx.clone();
+
+    rt.spawn(async move {
+        let installed_map = pacman::installed_versions_map().await.unwrap_or_default();
+        let (pac_res, aur_res, fp_res, ai_items) = tokio::join!(
+            async {
+                if matches!(
+                    filter,
+                    TuiSourceFilter::All | TuiSourceFilter::Official | TuiSourceFilter::ChaoticAur
+                ) {
+                    pacman::search_official(&query).await
+                } else {
+                    Ok(Vec::new())
+                }
+            },
+            async {
+                if matches!(filter, TuiSourceFilter::All | TuiSourceFilter::Aur) {
+                    aur_c.search_aur(&query, &installed_map).await
+                } else {
+                    Ok(Vec::new())
+                }
+            },
+            async {
+                if matches!(filter, TuiSourceFilter::All | TuiSourceFilter::Flatpak)
+                    && flatpak::is_available()
+                {
+                    flatpak::search_flatpak(&query, 40).await
+                } else {
+                    Ok(Vec::new())
+                }
+            },
+            async {
+                if matches!(filter, TuiSourceFilter::All | TuiSourceFilter::AppImage) {
+                    let needle = query.to_lowercase();
+                    appimage::catalog_summaries(None)
+                        .into_iter()
+                        .filter(|p| {
+                            p.name.to_lowercase().contains(&needle)
+                                || p.id.to_lowercase().contains(&needle)
+                                || p.description.to_lowercase().contains(&needle)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            }
+        );
+
+        let mut combined = Vec::new();
+        let mut warnings = Vec::new();
+
+        match pac_res {
+            Ok(mut items) => {
+                if filter == TuiSourceFilter::ChaoticAur {
+                    items.retain(|p| p.source.is_chaotic());
+                } else if filter == TuiSourceFilter::Official {
+                    items.retain(|p| matches!(p.source, PackageSource::Official(_)));
+                }
+                combined.extend(items);
+            }
+            Err(e) => warnings.push(format!("Pacman: {e}")),
+        }
+        match aur_res {
+            Ok(items) => combined.extend(items),
+            Err(e) => warnings.push(format!("AUR: {e}")),
+        }
+        match fp_res {
+            Ok(items) => combined.extend(items),
+            Err(e) => warnings.push(format!("Flatpak: {e}")),
+        }
+        combined.extend(ai_items);
+
+        let q = query.to_lowercase();
+        combined.sort_by(|a, b| {
+            let score = |p: &crate::model::PackageSummary| -> u8 {
+                let n = p.name.to_lowercase();
+                if n == q {
+                    0
+                } else if n.starts_with(&q) {
+                    1
+                } else {
+                    2
+                }
+            };
+            score(a)
+                .cmp(&score(b))
+                .then_with(|| b.installed.cmp(&a.installed))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+
+        let warning = if warnings.is_empty() {
+            None
+        } else {
+            Some(warnings.join(" | "))
+        };
+        let _ = tx.send(BackendMsg::SearchResults {
+            gen_id,
+            pkgs: combined,
+            warning,
+        });
+    });
+}
+
 fn spawn_installed_load(
     rt: &tokio::runtime::Handle,
     msg_tx: &mpsc::UnboundedSender<BackendMsg>,
     state: &mut TuiState,
 ) {
-    state.loading_installed = true;
     state.installed_gen = state.installed_gen.wrapping_add(1);
+    state.loading_installed = true;
     let gen_id = state.installed_gen;
     let filter = state.installed_filter;
     let tx = msg_tx.clone();
 
     rt.spawn(async move {
-        let mut combined = Vec::new();
+        let mut pkgs = Vec::new();
         let mut error = None;
-        match filter {
-            InstalledFilter::All => {
-                let (pac, fp) = tokio::join!(
-                    pacman::list_installed_pacman(InstalledFilter::All),
-                    flatpak::list_installed_flatpaks()
-                );
-                combined.extend(appimage::list_installed_appimages());
-                if let Ok(f) = fp {
-                    combined.extend(f);
-                }
-                match pac {
-                    Ok(p) => combined.extend(p),
-                    Err(e) => error = Some(e.to_string()),
-                }
-            }
-            InstalledFilter::Flatpak => match flatpak::list_installed_flatpaks().await {
-                Ok(f) => combined.extend(f),
+        let explicit_set = pacman::list_explicit_names().await;
+
+        if matches!(
+            filter,
+            InstalledFilter::All
+                | InstalledFilter::Official
+                | InstalledFilter::Aur
+                | InstalledFilter::Explicit
+        ) {
+            match pacman::list_installed_pacman(filter).await {
+                Ok(items) => pkgs.extend(items),
                 Err(e) => error = Some(e.to_string()),
-            },
-            InstalledFilter::AppImage => {
-                combined.extend(appimage::list_installed_appimages());
             }
-            other => match pacman::list_installed_pacman(other).await {
-                Ok(p) => combined.extend(p),
-                Err(e) => error = Some(e.to_string()),
-            },
         }
+        if matches!(filter, InstalledFilter::All | InstalledFilter::Flatpak)
+            && flatpak::is_available()
+        {
+            if let Ok(items) = flatpak::list_installed_flatpaks().await {
+                pkgs.extend(items);
+            }
+        }
+        if matches!(filter, InstalledFilter::All | InstalledFilter::AppImage) {
+            pkgs.extend(appimage::list_installed_appimages());
+        }
+
+        pkgs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         let _ = tx.send(BackendMsg::InstalledLoaded {
             gen_id,
-            pkgs: combined,
+            pkgs,
+            explicit_set,
             error,
         });
     });
@@ -803,49 +1140,80 @@ fn spawn_updates_load(
     msg_tx: &mpsc::UnboundedSender<BackendMsg>,
     state: &mut TuiState,
 ) {
-    state.loading_updates = true;
     state.updates_gen = state.updates_gen.wrapping_add(1);
+    state.loading_updates = true;
     let gen_id = state.updates_gen;
     let aur_c = Arc::clone(aur);
     let tx = msg_tx.clone();
 
     rt.spawn(async move {
-        let (official_res, foreign_res, flatpak_res, appimage_res) = tokio::join!(
+        let foreign = pacman::list_foreign_versions().await.unwrap_or_default();
+        let (pac_res, aur_res, fp_res, ai_res) = tokio::join!(
             pacman::check_official_updates(),
-            pacman::list_foreign_versions(),
-            flatpak::check_flatpak_updates(),
+            aur_c.check_aur_updates(&foreign),
+            async {
+                if flatpak::is_available() {
+                    flatpak::check_flatpak_updates().await
+                } else {
+                    Ok(Vec::new())
+                }
+            },
             appimage::check_appimage_updates()
         );
-        let mut updates = Vec::new();
-        let mut warning = None;
-        match official_res {
-            Ok(items) => updates.extend(items),
-            Err(e) => warning = Some(format!("Official updates error: {e}")),
+
+        let mut all = Vec::new();
+        let mut warns = Vec::new();
+        match pac_res {
+            Ok(v) => all.extend(v),
+            Err(e) => warns.push(format!("Pacman: {e}")),
         }
-        if let Ok(foreign) = foreign_res {
-            match aur_c.check_aur_updates(&foreign).await {
-                Ok(items) => updates.extend(items),
-                Err(e) => {
-                    let msg = format!("AUR updates error: {e}");
-                    warning = Some(match warning {
-                        Some(prev) => format!("{prev}; {msg}"),
-                        None => msg,
-                    });
-                }
-            }
+        match aur_res {
+            Ok(v) => all.extend(v),
+            Err(e) => warns.push(format!("AUR: {e}")),
         }
-        if let Ok(items) = flatpak_res {
-            updates.extend(items);
+        match fp_res {
+            Ok(v) => all.extend(v),
+            Err(e) => warns.push(format!("Flatpak: {e}")),
         }
-        if let Ok(items) = appimage_res {
-            updates.extend(items);
+        match ai_res {
+            Ok(v) => all.extend(v),
+            Err(e) => warns.push(format!("AppImage: {e}")),
         }
-        updates.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+
+        let warning = if warns.is_empty() {
+            None
+        } else {
+            Some(warns.join(" | "))
+        };
         let _ = tx.send(BackendMsg::UpdatesLoaded {
             gen_id,
-            updates,
+            updates: all,
             warning,
         });
+    });
+}
+
+fn spawn_processes_load(
+    rt: &tokio::runtime::Handle,
+    msg_tx: &mpsc::UnboundedSender<BackendMsg>,
+) {
+    let tx = msg_tx.clone();
+    rt.spawn(async move {
+        let snapshot = tokio::task::spawn_blocking(processes::collect_snapshot)
+            .await
+            .unwrap_or_else(|_| processes::collect_snapshot());
+        let _ = tx.send(BackendMsg::ProcessesLoaded { snapshot });
+    });
+}
+
+fn spawn_chaotic_check(
+    rt: &tokio::runtime::Handle,
+    msg_tx: &mpsc::UnboundedSender<BackendMsg>,
+) {
+    let tx = msg_tx.clone();
+    rt.spawn(async move {
+        let enabled = pacman::has_chaotic_aur().await;
+        let _ = tx.send(BackendMsg::ChaoticStatus { enabled });
     });
 }
 
@@ -856,71 +1224,29 @@ fn spawn_detail_load(
     state: &mut TuiState,
     summary: crate::model::PackageSummary,
 ) {
-    state.loading_detail = true;
-    state.show_pkgbuild = false;
-    state.pkgbuild_text = None;
-    state.loading_pkgbuild = false;
-    state.detail_scroll = 0;
     state.detail_gen = state.detail_gen.wrapping_add(1);
+    state.loading_detail = true;
+    state.detail = None;
     let gen_id = state.detail_gen;
-
     let aur_c = Arc::clone(aur);
     let tx = msg_tx.clone();
 
     rt.spawn(async move {
-        let result = match &summary.source {
+        let res = match summary.source {
             PackageSource::AppImage => appimage::get_appimage_detail(&summary.id),
-            PackageSource::Flatpak(remote) => {
+            PackageSource::Flatpak(ref remote) => {
                 flatpak::get_flatpak_detail(&summary.id, remote, summary.installed).await
             }
             PackageSource::Aur => {
                 let installed_map = pacman::installed_versions_map().await.unwrap_or_default();
-                let is_installed = installed_map.contains_key(&summary.id);
-                match aur_c.get_aur_detail(&summary.id, &installed_map).await {
-                    Ok(d) => Ok(d),
-                    Err(err) if is_installed => pacman::get_official_detail(&summary.id, true)
-                        .await
-                        .map(|mut d| {
-                            d.summary.source = PackageSource::Aur;
-                            d
-                        })
-                        .or(Err(err)),
-                    Err(err) => Err(err),
-                }
+                aur_c.get_aur_detail(&summary.id, &installed_map).await
             }
             PackageSource::Official(_) | PackageSource::ChaoticAur => {
-                let installed_map = pacman::installed_versions_map().await.unwrap_or_default();
-                let is_installed = installed_map.contains_key(&summary.id);
-                pacman::get_official_detail(&summary.id, is_installed).await
+                pacman::get_official_detail(&summary.id, summary.installed).await
             }
-        };
+        }
+        .map_err(|e| e.to_string());
 
-        let _ = tx.send(BackendMsg::DetailLoaded {
-            gen_id,
-            result: result.map_err(|e| e.to_string()),
-        });
-    });
-}
-
-fn spawn_pkgbuild_load(
-    rt: &tokio::runtime::Handle,
-    aur: &Arc<AurClient>,
-    msg_tx: &mpsc::UnboundedSender<BackendMsg>,
-    state: &mut TuiState,
-    pkg_base: String,
-) {
-    state.loading_pkgbuild = true;
-    let gen_id = state.detail_gen;
-    let aur_c = Arc::clone(aur);
-    let tx = msg_tx.clone();
-    rt.spawn(async move {
-        let res = aur_c
-            .fetch_pkgbuild(&pkg_base)
-            .await
-            .map_err(|e| e.to_string());
-        let _ = tx.send(BackendMsg::PkgbuildLoaded {
-            gen_id,
-            result: res,
-        });
+        let _ = tx.send(BackendMsg::DetailLoaded { gen_id, result: res });
     });
 }

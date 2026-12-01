@@ -2,19 +2,65 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use crate::backend::featured::Category;
+use crate::backend::processes::SystemSnapshot;
 use crate::config::AppConfig;
 use crate::model::{
-    InstalledFilter, PackageDetail, PackageSummary, SourceFilter, TaskEvent, UpdateItem,
+    InstalledFilter, PackageDetail, PackageSource, PackageSummary, SourceFilter, TaskEvent,
+    UpdateItem,
 };
 
 pub const TUI_MAX_LOG_LINES: usize = 500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
-    Search,
+    Explore,
     Installed,
     AppImages,
+    Processes,
     Updates,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TuiSourceFilter {
+    All,
+    Official,
+    ChaoticAur,
+    Aur,
+    Flatpak,
+    AppImage,
+}
+
+impl TuiSourceFilter {
+    pub fn from_source_filter(f: SourceFilter) -> Self {
+        match f {
+            SourceFilter::All => Self::All,
+            SourceFilter::Official => Self::Official,
+            SourceFilter::Aur => Self::Aur,
+            SourceFilter::Flatpak => Self::Flatpak,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Official => "Official",
+            Self::ChaoticAur => "Chaotic-AUR",
+            Self::Aur => "AUR",
+            Self::Flatpak => "Flatpak",
+            Self::AppImage => "AppImage",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::Official,
+            Self::Official => Self::ChaoticAur,
+            Self::ChaoticAur => Self::Aur,
+            Self::Aur => Self::Flatpak,
+            Self::Flatpak => Self::AppImage,
+            Self::AppImage => Self::All,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +68,25 @@ pub enum InputMode {
     Normal,
     Editing,
     AddAppImage,
+}
+
+#[derive(Debug, Clone)]
+pub enum ConfirmAction {
+    Uninstall {
+        id: String,
+        name: String,
+        source: PackageSource,
+        step: u8,
+    },
+    EnableChaoticAur,
+    CleanOrphans {
+        packages: Vec<String>,
+    },
+    ClearCache,
+    ForceKillProcess {
+        pid: i32,
+        name: String,
+    },
 }
 
 pub enum BackendMsg {
@@ -40,6 +105,7 @@ pub enum BackendMsg {
     InstalledLoaded {
         gen_id: u64,
         pkgs: Vec<PackageSummary>,
+        explicit_set: HashSet<String>,
         error: Option<String>,
     },
     AppImagesLoaded {
@@ -50,6 +116,9 @@ pub enum BackendMsg {
         updates: Vec<UpdateItem>,
         warning: Option<String>,
     },
+    ProcessesLoaded {
+        snapshot: SystemSnapshot,
+    },
     DetailLoaded {
         gen_id: u64,
         result: Result<PackageDetail, String>,
@@ -57,6 +126,12 @@ pub enum BackendMsg {
     PkgbuildLoaded {
         gen_id: u64,
         result: Result<String, String>,
+    },
+    ChaoticStatus {
+        enabled: bool,
+    },
+    OrphansLoaded {
+        packages: Vec<String>,
     },
     IconFetched {
         pkg_id: String,
@@ -70,9 +145,11 @@ pub struct TuiState {
     pub input_mode: InputMode,
     pub search_query: String,
     pub installed_filter_text: String,
+    pub process_filter_text: String,
     pub add_appimage_input: String,
 
-    pub source_filter: SourceFilter,
+    pub source_filter: TuiSourceFilter,
+    pub chaotic_enabled: bool,
     pub category_idx: usize,
     pub installed_filter: InstalledFilter,
 
@@ -88,12 +165,17 @@ pub struct TuiState {
 
     pub all_installed: Vec<PackageSummary>,
     pub visible_installed: Vec<PackageSummary>,
+    pub explicit_packages: HashSet<String>,
     pub installed_selected: usize,
     pub loading_installed: bool,
     pub installed_gen: u64,
 
     pub appimages: Vec<PackageSummary>,
     pub appimages_selected: usize,
+
+    pub system_snapshot: Option<SystemSnapshot>,
+    pub processes_apps_only: bool,
+    pub processes_selected: usize,
 
     pub updates: Vec<UpdateItem>,
     pub updates_selected: usize,
@@ -120,6 +202,9 @@ pub struct TuiState {
     pub show_sidebar: bool,
     pub show_settings: bool,
     pub settings_selected: usize,
+    pub show_help: bool,
+    pub confirm_modal: Option<ConfirmAction>,
+    pub tick: u64,
 }
 
 impl Default for TuiState {
@@ -131,14 +216,17 @@ impl Default for TuiState {
 impl TuiState {
     pub fn new() -> Self {
         let config = AppConfig::load();
-        let source_filter = config.default_source.to_source_filter();
+        let source_filter = TuiSourceFilter::from_source_filter(config.default_source.to_source_filter());
+        let chaotic_enabled = false;
         Self {
-            tab: ActiveTab::Search,
+            tab: ActiveTab::Explore,
             input_mode: InputMode::Normal,
             search_query: String::new(),
             installed_filter_text: String::new(),
+            process_filter_text: String::new(),
             add_appimage_input: String::new(),
             source_filter,
+            chaotic_enabled,
             category_idx: 0,
             installed_filter: InstalledFilter::All,
             search_items: Vec::new(),
@@ -152,11 +240,15 @@ impl TuiState {
             search_gen: 0,
             all_installed: Vec::new(),
             visible_installed: Vec::new(),
+            explicit_packages: HashSet::new(),
             installed_selected: 0,
             loading_installed: true,
             installed_gen: 0,
             appimages: Vec::new(),
             appimages_selected: 0,
+            system_snapshot: None,
+            processes_apps_only: true,
+            processes_selected: 0,
             updates: Vec::new(),
             updates_selected: 0,
             loading_updates: true,
@@ -175,9 +267,12 @@ impl TuiState {
             logs: Vec::new(),
             status_notice: None,
             config,
-            show_sidebar: false,
+            show_sidebar: true,
             show_settings: false,
             settings_selected: 0,
+            show_help: false,
+            confirm_modal: None,
+            tick: 0,
         }
     }
 
@@ -186,12 +281,7 @@ impl TuiState {
     }
 
     pub fn cycle_source_filter(&mut self) {
-        self.source_filter = match self.source_filter {
-            SourceFilter::All => SourceFilter::Official,
-            SourceFilter::Official => SourceFilter::Aur,
-            SourceFilter::Aur => SourceFilter::Flatpak,
-            SourceFilter::Flatpak => SourceFilter::All,
-        };
+        self.source_filter = self.source_filter.next();
     }
 
     pub fn cycle_installed_filter(&mut self) {
@@ -217,32 +307,70 @@ impl TuiState {
         }
     }
 
-    pub fn cycle_selected_setting(&mut self) {
+    pub fn cycle_selected_setting(&mut self) -> Option<String> {
         match self.settings_selected {
-            0 => self.config.layout = self.config.layout.toggle(),
-            1 => self.config.theme = self.config.theme.next(),
-            2 => self.config.aur_helper = self.config.aur_helper.next(),
-            3 => self.config.default_source = self.config.default_source.next(),
-            4 => self.config.tui_icons = !self.config.tui_icons,
-            5 => self.config.show_promo = !self.config.show_promo,
-            _ => {}
+            0 => {
+                self.config.layout = self.config.layout.toggle();
+                None
+            }
+            1 => {
+                self.config.aur_helper = self.config.aur_helper.next();
+                None
+            }
+            2 => {
+                self.config.default_source = self.config.default_source.next();
+                None
+            }
+            3 => {
+                self.config.tui_icons = !self.config.tui_icons;
+                None
+            }
+            4 => {
+                if self.config.remember_password || crate::backend::auth::has_saved_password() {
+                    crate::backend::auth::clear_password();
+                    self.config.remember_password = false;
+                    Some("Cleared saved sudo password".to_string())
+                } else {
+                    Some("Configure saved sudo password in the GUI Settings".to_string())
+                }
+            }
+            _ => None,
         }
+    }
+
+    pub fn visible_processes(&self) -> Vec<&crate::backend::processes::ProcessInfo> {
+        let Some(ref snap) = self.system_snapshot else {
+            return Vec::new();
+        };
+        let needle = self.process_filter_text.trim().to_lowercase();
+        snap.processes
+            .iter()
+            .filter(|p| !self.processes_apps_only || p.is_user_app)
+            .filter(|p| {
+                needle.is_empty()
+                    || p.name.to_lowercase().contains(&needle)
+                    || p.cmdline.to_lowercase().contains(&needle)
+                    || p.pid.to_string().contains(&needle)
+            })
+            .collect()
     }
 
     pub fn current_list_len(&self) -> usize {
         match self.tab {
-            ActiveTab::Search => self.search_items.len(),
+            ActiveTab::Explore => self.search_items.len(),
             ActiveTab::Installed => self.visible_installed.len(),
             ActiveTab::AppImages => self.appimages.len(),
+            ActiveTab::Processes => self.visible_processes().len(),
             ActiveTab::Updates => self.updates.len(),
         }
     }
 
     pub fn selected_index(&self) -> usize {
         match self.tab {
-            ActiveTab::Search => self.search_selected,
+            ActiveTab::Explore => self.search_selected,
             ActiveTab::Installed => self.installed_selected,
             ActiveTab::AppImages => self.appimages_selected,
+            ActiveTab::Processes => self.processes_selected,
             ActiveTab::Updates => self.updates_selected,
         }
     }
@@ -258,9 +386,10 @@ impl TuiState {
             return false;
         }
         match self.tab {
-            ActiveTab::Search => self.search_selected = next,
+            ActiveTab::Explore => self.search_selected = next,
             ActiveTab::Installed => self.installed_selected = next,
             ActiveTab::AppImages => self.appimages_selected = next,
+            ActiveTab::Processes => self.processes_selected = next,
             ActiveTab::Updates => self.updates_selected = next,
         }
         true
@@ -268,15 +397,15 @@ impl TuiState {
 
     pub fn selected_summary(&self) -> Option<PackageSummary> {
         match self.tab {
-            ActiveTab::Search => self.search_items.get(self.search_selected).cloned(),
+            ActiveTab::Explore => self.search_items.get(self.search_selected).cloned(),
             ActiveTab::Installed => self.visible_installed.get(self.installed_selected).cloned(),
             ActiveTab::AppImages => self.appimages.get(self.appimages_selected).cloned(),
-            ActiveTab::Updates => None,
+            ActiveTab::Processes | ActiveTab::Updates => None,
         }
     }
 
     pub fn should_load_more_discovery(&self) -> bool {
-        self.tab == ActiveTab::Search
+        self.tab == ActiveTab::Explore
             && self.in_discovery_mode
             && !self.loading_more
             && !self.loading_search
@@ -337,5 +466,10 @@ impl TuiState {
             let excess = self.logs.len() - TUI_MAX_LOG_LINES;
             self.logs.drain(0..excess);
         }
+    }
+
+    pub fn spinner_glyph(&self) -> &'static str {
+        const FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        FRAMES[(self.tick as usize) % FRAMES.len()]
     }
 }

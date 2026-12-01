@@ -7,3 +7,4 @@ pub mod icons;
 pub mod pacman;
 pub mod processes;
 pub mod runner;
+pub mod xdg;

@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::backend::xdg;
 use crate::model::SourceFilter;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,8 +142,6 @@ pub struct AppConfig {
     pub appimage_dir: String,
     #[serde(default = "default_true")]
     pub tui_icons: bool,
-    #[serde(default = "default_true")]
-    pub show_promo: bool,
     #[serde(default)]
     pub remember_password: bool,
 }
@@ -156,7 +155,6 @@ impl Default for AppConfig {
             default_source: DefaultSource::All,
             appimage_dir: default_appimage_dir(),
             tui_icons: true,
-            show_promo: true,
             remember_password: false,
         }
     }
@@ -164,15 +162,7 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn config_path() -> PathBuf {
-        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-            if !xdg.trim().is_empty() {
-                return PathBuf::from(xdg).join("imperium-arcore/config.json");
-            }
-        }
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        home.join(".config/imperium-arcore/config.json")
+        xdg::config_dir().join("config.json")
     }
 
     pub fn load() -> Self {
@@ -191,12 +181,9 @@ impl AppConfig {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
-        std::fs::write(path, json)
+        xdg::atomic_write(path, json.as_bytes())
     }
 }
 
@@ -215,7 +202,6 @@ mod tests {
             default_source: DefaultSource::Flatpak,
             appimage_dir: "/tmp/apps".into(),
             tui_icons: false,
-            show_promo: false,
             remember_password: true,
         };
         custom.save_to(&path).unwrap();

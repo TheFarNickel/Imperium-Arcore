@@ -3,6 +3,7 @@ use std::path::Path;
 use std::process::Stdio;
 use tokio::process::Command;
 
+use crate::backend::xdg;
 use crate::model::{
     InstalledFilter, PackageDetail, PackageSource, PackageSummary, StoreError, UpdateItem,
 };
@@ -472,15 +473,7 @@ pub async fn list_package_files(pkg_name: &str) -> Vec<String> {
 }
 
 fn user_applications_dir() -> std::path::PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        if !xdg.trim().is_empty() {
-            return std::path::PathBuf::from(xdg).join("applications");
-        }
-    }
-    let home = std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    home.join(".local/share/applications")
+    xdg::user_applications_dir()
 }
 
 pub async fn load_desktop_override(
@@ -570,10 +563,11 @@ pub async fn load_desktop_override(
     })
 }
 
-pub fn save_desktop_override(entry: &DesktopOverride) -> Result<String, StoreError> {
-    let original = std::fs::read_to_string(&entry.source_path).unwrap_or_else(|_| {
-        "[Desktop Entry]\nType=Application\n".to_string()
-    });
+fn build_desktop_override_body(original: &str, entry: &DesktopOverride) -> String {
+    let clean_name = xdg::sanitize_desktop_value(&entry.name);
+    let clean_comment = xdg::sanitize_desktop_value(&entry.comment);
+    let clean_exec = xdg::sanitize_desktop_value(&entry.exec);
+    let clean_icon = xdg::sanitize_desktop_value(&entry.icon);
 
     let mut out_lines: Vec<String> = Vec::new();
     let mut in_entry = false;
@@ -587,20 +581,20 @@ pub fn save_desktop_override(entry: &DesktopOverride) -> Result<String, StoreErr
         let t = line.trim();
         if t.starts_with('[') {
             if in_entry {
-                if !wrote_name && !entry.name.is_empty() {
-                    out_lines.push(format!("Name={}", entry.name));
+                if !wrote_name && !clean_name.is_empty() {
+                    out_lines.push(format!("Name={clean_name}"));
                     wrote_name = true;
                 }
-                if !wrote_comment && !entry.comment.is_empty() {
-                    out_lines.push(format!("Comment={}", entry.comment));
+                if !wrote_comment && !clean_comment.is_empty() {
+                    out_lines.push(format!("Comment={clean_comment}"));
                     wrote_comment = true;
                 }
-                if !wrote_exec && !entry.exec.is_empty() {
-                    out_lines.push(format!("Exec={}", entry.exec));
+                if !wrote_exec && !clean_exec.is_empty() {
+                    out_lines.push(format!("Exec={clean_exec}"));
                     wrote_exec = true;
                 }
-                if !wrote_icon && !entry.icon.is_empty() {
-                    out_lines.push(format!("Icon={}", entry.icon));
+                if !wrote_icon && !clean_icon.is_empty() {
+                    out_lines.push(format!("Icon={clean_icon}"));
                     wrote_icon = true;
                 }
                 if !wrote_nodisplay {
@@ -617,22 +611,22 @@ pub fn save_desktop_override(entry: &DesktopOverride) -> Result<String, StoreErr
         }
         if in_entry {
             if t.starts_with("Name=") && !wrote_name {
-                out_lines.push(format!("Name={}", entry.name));
+                out_lines.push(format!("Name={clean_name}"));
                 wrote_name = true;
                 continue;
             }
             if t.starts_with("Comment=") && !wrote_comment {
-                out_lines.push(format!("Comment={}", entry.comment));
+                out_lines.push(format!("Comment={clean_comment}"));
                 wrote_comment = true;
                 continue;
             }
             if t.starts_with("Exec=") && !wrote_exec {
-                out_lines.push(format!("Exec={}", entry.exec));
+                out_lines.push(format!("Exec={clean_exec}"));
                 wrote_exec = true;
                 continue;
             }
             if t.starts_with("Icon=") && !wrote_icon {
-                out_lines.push(format!("Icon={}", entry.icon));
+                out_lines.push(format!("Icon={clean_icon}"));
                 wrote_icon = true;
                 continue;
             }
@@ -649,17 +643,17 @@ pub fn save_desktop_override(entry: &DesktopOverride) -> Result<String, StoreErr
     }
 
     if in_entry {
-        if !wrote_name && !entry.name.is_empty() {
-            out_lines.push(format!("Name={}", entry.name));
+        if !wrote_name && !clean_name.is_empty() {
+            out_lines.push(format!("Name={clean_name}"));
         }
-        if !wrote_comment && !entry.comment.is_empty() {
-            out_lines.push(format!("Comment={}", entry.comment));
+        if !wrote_comment && !clean_comment.is_empty() {
+            out_lines.push(format!("Comment={clean_comment}"));
         }
-        if !wrote_exec && !entry.exec.is_empty() {
-            out_lines.push(format!("Exec={}", entry.exec));
+        if !wrote_exec && !clean_exec.is_empty() {
+            out_lines.push(format!("Exec={clean_exec}"));
         }
-        if !wrote_icon && !entry.icon.is_empty() {
-            out_lines.push(format!("Icon={}", entry.icon));
+        if !wrote_icon && !clean_icon.is_empty() {
+            out_lines.push(format!("Icon={clean_icon}"));
         }
         if !wrote_nodisplay {
             out_lines.push(format!(
@@ -669,15 +663,33 @@ pub fn save_desktop_override(entry: &DesktopOverride) -> Result<String, StoreErr
         }
     }
 
+    format!("{}\n", out_lines.join("\n"))
+}
+
+pub fn save_desktop_override(entry: &DesktopOverride) -> Result<String, StoreError> {
+    if !xdg::is_safe_filename(&entry.file_name) || !entry.file_name.ends_with(".desktop") {
+        return Err(StoreError::Command {
+            cmd: entry.file_name.clone(),
+            message: "Invalid desktop file name".to_string(),
+        });
+    }
+    let original = std::fs::read_to_string(&entry.source_path).unwrap_or_else(|_| {
+        "[Desktop Entry]\nType=Application\n".to_string()
+    });
+    let body = build_desktop_override_body(&original, entry);
     let dir = user_applications_dir();
-    std::fs::create_dir_all(&dir)?;
     let target = dir.join(&entry.file_name);
-    let body = format!("{}\n", out_lines.join("\n"));
-    std::fs::write(&target, body)?;
+    xdg::atomic_write(&target, body.as_bytes())?;
     Ok(target.to_string_lossy().into_owned())
 }
 
 pub fn reset_desktop_override(file_name: &str) -> Result<(), StoreError> {
+    if !xdg::is_safe_filename(file_name) {
+        return Err(StoreError::Command {
+            cmd: file_name.to_string(),
+            message: "Invalid desktop file name".to_string(),
+        });
+    }
     let target = user_applications_dir().join(file_name);
     if target.is_file() {
         std::fs::remove_file(&target)?;
@@ -752,5 +764,37 @@ extra/firefox 159.0-1
     fn test_escape_posix_ere() {
         assert_eq!(escape_posix_ere("c++"), r"c\+\+");
         assert_eq!(escape_posix_ere("foo[1].bar"), r"foo\[1\]\.bar");
+    }
+
+    #[test]
+    fn test_build_desktop_override_preserves_actions_and_sanitizes() {
+        let original = "\
+[Desktop Entry]
+Type=Application
+Name=Firefox
+Exec=/usr/lib/firefox/firefox %u
+Icon=firefox
+
+[Desktop Action new-window]
+Name=Open a New Window
+Exec=/usr/lib/firefox/firefox --new-window %u
+";
+        let entry = DesktopOverride {
+            file_name: "firefox.desktop".into(),
+            name: "My Browser\nExec=injected".into(),
+            comment: "Fast".into(),
+            exec: "/usr/lib/firefox/firefox --private-window".into(),
+            icon: "firefox".into(),
+            no_display: true,
+            is_user_override: true,
+            source_path: String::new(),
+        };
+        let body = build_desktop_override_body(original, &entry);
+        assert!(body.contains("Name=My BrowserExec=injected"));
+        assert!(!body.contains("\nExec=injected"));
+        assert!(body.contains("NoDisplay=true"));
+        assert!(body.contains("[Desktop Action new-window]"));
+        assert!(body.contains("Name=Open a New Window"));
+        assert!(body.contains("Exec=/usr/lib/firefox/firefox --new-window %u"));
     }
 }

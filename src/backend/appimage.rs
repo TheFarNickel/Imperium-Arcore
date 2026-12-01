@@ -1,38 +1,40 @@
+use std::collections::HashMap;
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
+use crate::backend::xdg;
 use crate::model::{
     AppImageEntry, PackageDetail, PackageSource, PackageSummary, StoreError, UpdateItem,
 };
+
+static REGISTRY_LOCK: Mutex<()> = Mutex::new(());
+static EXTRACT_SEQ: AtomicU64 = AtomicU64::new(0);
+static GITHUB_RELEASE_CACHE: OnceLock<Mutex<HashMap<String, (Instant, GitHubAppImageRelease)>>> =
+    OnceLock::new();
+const GITHUB_CACHE_TTL: Duration = Duration::from_secs(600);
 
 fn github_http() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
-            .user_agent("imperium-arcore/0.1")
+            .user_agent("imperium-arcore/0.1.4")
             .build()
             .expect("failed to build GitHub HTTP client")
     })
 }
 
 pub fn data_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        if !xdg.trim().is_empty() {
-            return PathBuf::from(xdg).join("imperium-arcore");
-        }
-    }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".local/share/imperium-arcore")
+    xdg::data_dir()
 }
 
 pub fn registry_path() -> PathBuf {
@@ -44,15 +46,7 @@ pub fn appimage_icons_dir() -> PathBuf {
 }
 
 pub fn applications_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        if !xdg.trim().is_empty() {
-            return PathBuf::from(xdg).join("applications");
-        }
-    }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".local/share/applications")
+    xdg::user_applications_dir()
 }
 
 pub fn slugify_id(name: &str) -> String {
@@ -108,11 +102,8 @@ pub fn save_registry(entries: &[AppImageEntry]) -> Result<(), StoreError> {
 }
 
 pub fn save_registry_to(path: &Path, entries: &[AppImageEntry]) -> Result<(), StoreError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let json = serde_json::to_string_pretty(entries)?;
-    std::fs::write(path, json)?;
+    xdg::atomic_write(path, json.as_bytes())?;
     Ok(())
 }
 
@@ -569,43 +560,46 @@ pub fn get_appimage_detail(id: &str) -> Result<PackageDetail, StoreError> {
 }
 
 pub fn build_desktop_content(entry: &AppImageEntry) -> String {
-    let exec_cmd = if entry.env_vars.trim().is_empty() {
-        if entry.exec_args.trim().is_empty() {
-            format!("\"{}\" %U", entry.file_path)
+    let clean_name = xdg::sanitize_desktop_value(&entry.name);
+    let clean_env = xdg::sanitize_desktop_value(&entry.env_vars);
+    let clean_args = xdg::sanitize_desktop_value(&entry.exec_args);
+    let escaped_path = xdg::escape_desktop_exec_path(&entry.file_path);
+
+    let exec_cmd = if clean_env.is_empty() {
+        if clean_args.is_empty() {
+            format!("{escaped_path} %U")
         } else {
-            format!("\"{}\" {} %U", entry.file_path, entry.exec_args.trim())
+            format!("{escaped_path} {clean_args} %U")
         }
-    } else if entry.exec_args.trim().is_empty() {
-        format!("env {} \"{}\" %U", entry.env_vars.trim(), entry.file_path)
+    } else if clean_args.is_empty() {
+        format!("env {clean_env} {escaped_path} %U")
     } else {
-        format!(
-            "env {} \"{}\" {} %U",
-            entry.env_vars.trim(),
-            entry.file_path,
-            entry.exec_args.trim()
-        )
+        format!("env {clean_env} {escaped_path} {clean_args} %U")
     };
 
     let icon = entry
         .icon_path
         .as_deref()
-        .unwrap_or("application-x-executable");
-    let cats = if entry.categories.trim().is_empty() {
+        .map(xdg::sanitize_desktop_value)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "application-x-executable".to_string());
+    let clean_cats = xdg::sanitize_desktop_value(&entry.categories);
+    let cats = if clean_cats.is_empty() {
         "Utility;".to_string()
-    } else if entry.categories.ends_with(';') {
-        entry.categories.clone()
+    } else if clean_cats.ends_with(';') {
+        clean_cats
     } else {
-        format!("{};", entry.categories)
+        format!("{clean_cats};")
     };
-    let comment = if entry.comment.trim().is_empty() {
-        format!("{} (AppImage)", entry.name)
+    let clean_comment = xdg::sanitize_desktop_value(&entry.comment);
+    let comment = if clean_comment.is_empty() {
+        format!("{clean_name} (AppImage)")
     } else {
-        entry.comment.clone()
+        clean_comment
     };
 
     format!(
-        "[Desktop Entry]\nType=Application\nName={}\nComment={}\nExec={}\nIcon={}\nTerminal=false\nCategories={}\nX-AppImage-Managed-By=Imperium-Arcore\n",
-        entry.name, comment, exec_cmd, icon, cats
+        "[Desktop Entry]\nType=Application\nName={clean_name}\nComment={comment}\nExec={exec_cmd}\nIcon={icon}\nTerminal=false\nCategories={cats}\nX-AppImage-Managed-By=Imperium-Arcore\n"
     )
 }
 
@@ -625,6 +619,21 @@ struct ExtractedMeta {
     icon_path: Option<String>,
 }
 
+fn find_squashfs_offset(path: &Path) -> Option<u64> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; 2 * 1024 * 1024];
+    let n = file.read(&mut buf).ok()?;
+    let data = &buf[..n];
+    if data.len() < 4096 || &data[0..4] != b"\x7fELF" {
+        return None;
+    }
+    let start = 4096usize;
+    data[start..]
+        .windows(4)
+        .position(|w| w == b"hsqs")
+        .map(|pos| (start + pos) as u64)
+}
+
 async fn extract_appimage_metadata(appimage_path: &Path, id: &str) -> ExtractedMeta {
     let mut meta = ExtractedMeta {
         name: None,
@@ -633,28 +642,42 @@ async fn extract_appimage_metadata(appimage_path: &Path, id: &str) -> ExtractedM
         icon_path: None,
     };
 
-    let tmp = std::env::temp_dir().join(format!(
-        "imperium-extract-{}-{}",
-        id,
-        std::process::id()
-    ));
+    let Some(offset) = find_squashfs_offset(appimage_path) else {
+        return meta;
+    };
+
+    let Ok(base) = xdg::private_runtime_dir() else {
+        return meta;
+    };
+    let seq = EXTRACT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = base.join(format!("extract-{id}-{}-{seq}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     if std::fs::create_dir_all(&tmp).is_err() {
         return meta;
     }
+    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700));
 
+    let root = tmp.join("squashfs-root");
     let extract_res = tokio::time::timeout(
         Duration::from_secs(15),
-        Command::new(appimage_path)
-            .arg("--appimage-extract")
-            .current_dir(&tmp)
+        Command::new("unsquashfs")
+            .arg("-o")
+            .arg(offset.to_string())
+            .arg("-d")
+            .arg(&root)
+            .arg("-no-progress")
+            .arg(appimage_path)
+            .arg("*.desktop")
+            .arg(".DirIcon")
+            .arg("*.png")
+            .arg("*.svg")
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status(),
     )
     .await;
 
-    let root = tmp.join("squashfs-root");
     if extract_res.is_ok() && root.is_dir() {
         if let Ok(entries) = std::fs::read_dir(&root) {
             for entry in entries.flatten() {
@@ -672,16 +695,19 @@ async fn extract_appimage_metadata(appimage_path: &Path, id: &str) -> ExtractedM
                                 continue;
                             }
                             if let Some(v) = l.strip_prefix("Name=") {
-                                if meta.name.is_none() && !v.trim().is_empty() {
-                                    meta.name = Some(v.trim().to_string());
+                                let clean = xdg::sanitize_desktop_value(v);
+                                if meta.name.is_none() && !clean.is_empty() {
+                                    meta.name = Some(clean);
                                 }
                             } else if let Some(v) = l.strip_prefix("Comment=") {
-                                if meta.comment.is_none() && !v.trim().is_empty() {
-                                    meta.comment = Some(v.trim().to_string());
+                                let clean = xdg::sanitize_desktop_value(v);
+                                if meta.comment.is_none() && !clean.is_empty() {
+                                    meta.comment = Some(clean);
                                 }
                             } else if let Some(v) = l.strip_prefix("Categories=") {
-                                if meta.categories.is_none() && !v.trim().is_empty() {
-                                    meta.categories = Some(v.trim().to_string());
+                                let clean = xdg::sanitize_desktop_value(v);
+                                if meta.categories.is_none() && !clean.is_empty() {
+                                    meta.categories = Some(clean);
                                 }
                             }
                         }
@@ -714,10 +740,11 @@ async fn extract_appimage_metadata(appimage_path: &Path, id: &str) -> ExtractedM
 }
 
 fn find_extracted_icon(root: &Path) -> Option<PathBuf> {
+    let canon_root = std::fs::canonicalize(root).ok()?;
     let dir_icon = root.join(".DirIcon");
     if dir_icon.exists() {
         if let Ok(resolved) = std::fs::canonicalize(&dir_icon) {
-            if resolved.is_file() {
+            if resolved.starts_with(&canon_root) && resolved.is_file() {
                 return Some(resolved);
             }
         }
@@ -726,8 +753,12 @@ fn find_extracted_icon(root: &Path) -> Option<PathBuf> {
         for entry in entries.flatten() {
             let p = entry.path();
             if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-                if matches!(ext.to_ascii_lowercase().as_str(), "png" | "svg") && p.is_file() {
-                    return Some(p);
+                if matches!(ext.to_ascii_lowercase().as_str(), "png" | "svg") {
+                    if let Ok(resolved) = std::fs::canonicalize(&p) {
+                        if resolved.starts_with(&canon_root) && resolved.is_file() {
+                            return Some(resolved);
+                        }
+                    }
                 }
             }
         }
@@ -822,53 +853,65 @@ pub async fn import_local_appimage(
             .unwrap_or_default(),
     };
 
-    std::fs::write(&desktop_path, build_desktop_content(&entry))?;
+    xdg::atomic_write(&desktop_path, build_desktop_content(&entry).as_bytes())?;
     refresh_desktop_db();
 
-    let mut entries = load_registry();
-    if let Some(pos) = entries.iter().position(|e| e.id == entry.id) {
-        let old_file = entries[pos].file_path.clone();
-        if old_file != entry.file_path {
-            let _ = std::fs::remove_file(&old_file);
+    {
+        let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = load_registry();
+        if let Some(pos) = entries.iter().position(|e| e.id == entry.id) {
+            let old_file = entries[pos].file_path.clone();
+            if old_file != entry.file_path {
+                let _ = std::fs::remove_file(&old_file);
+            }
+            entries[pos] = entry.clone();
+        } else {
+            entries.push(entry.clone());
         }
-        entries[pos] = entry.clone();
-    } else {
-        entries.push(entry.clone());
+        entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        save_registry(&entries)?;
     }
-    entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    save_registry(&entries)?;
 
     Ok(entry)
 }
 
 pub fn update_appimage_entry(updated: AppImageEntry) -> Result<AppImageEntry, StoreError> {
-    std::fs::create_dir_all(applications_dir())?;
-    std::fs::write(&updated.desktop_path, build_desktop_content(&updated))?;
+    xdg::atomic_write(
+        Path::new(&updated.desktop_path),
+        build_desktop_content(&updated).as_bytes(),
+    )?;
     refresh_desktop_db();
 
-    let mut entries = load_registry();
-    if let Some(pos) = entries.iter().position(|e| e.id == updated.id) {
-        entries[pos] = updated.clone();
-    } else {
-        entries.push(updated.clone());
+    {
+        let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = load_registry();
+        if let Some(pos) = entries.iter().position(|e| e.id == updated.id) {
+            entries[pos] = updated.clone();
+        } else {
+            entries.push(updated.clone());
+        }
+        save_registry(&entries)?;
     }
-    save_registry(&entries)?;
     Ok(updated)
 }
 
 pub fn remove_appimage(id: &str) -> Result<(), StoreError> {
-    let mut entries = load_registry();
-    let Some(pos) = entries.iter().position(|e| e.id == id) else {
-        return Err(StoreError::NotFound(id.to_string()));
+    let entry = {
+        let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = load_registry();
+        let Some(pos) = entries.iter().position(|e| e.id == id) else {
+            return Err(StoreError::NotFound(id.to_string()));
+        };
+        let entry = entries.remove(pos);
+        save_registry(&entries)?;
+        entry
     };
-    let entry = entries.remove(pos);
 
     let _ = std::fs::remove_file(&entry.file_path);
     let _ = std::fs::remove_file(&entry.desktop_path);
     if let Some(ref icon) = entry.icon_path {
         let _ = std::fs::remove_file(icon);
     }
-    save_registry(&entries)?;
     refresh_desktop_db();
     Ok(())
 }
@@ -949,8 +992,24 @@ pub fn select_best_appimage_asset(assets: &[GitHubAssetDto]) -> Option<&GitHubAs
 pub async fn fetch_latest_github_appimage(repo_input: &str) -> Result<GitHubAppImageRelease, StoreError> {
     let repo = normalize_github_repo(repo_input)
         .ok_or_else(|| StoreError::GitHub(format!("Invalid GitHub repository: {repo_input}")))?;
+    let cache = GITHUB_RELEASE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, cached)) = guard.get(&repo) {
+            if ts.elapsed() < GITHUB_CACHE_TTL {
+                return Ok(cached.clone());
+            }
+        }
+    }
+
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let resp = github_http().get(&url).send().await?;
+    let mut req = github_http().get(&url);
+    if let Ok(token) = std::env::var("GITHUB_TOKEN") {
+        let trimmed = token.trim();
+        if !trimmed.is_empty() {
+            req = req.bearer_auth(trimmed);
+        }
+    }
+    let resp = req.send().await?;
     if !resp.status().is_success() {
         return Err(StoreError::GitHub(format!(
             "GitHub API returned {} for {repo}",
@@ -965,34 +1024,68 @@ pub async fn fetch_latest_github_appimage(repo_input: &str) -> Result<GitHubAppI
         ))
     })?;
 
-    Ok(GitHubAppImageRelease {
-        repo,
+    let result = GitHubAppImageRelease {
+        repo: repo.clone(),
         tag: release.tag_name,
         asset_name: asset.name.clone(),
         download_url: asset.browser_download_url.clone(),
         size: asset.size,
-    })
+    };
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(repo, (Instant::now(), result.clone()));
+    }
+    Ok(result)
 }
 
 pub async fn check_appimage_updates() -> Result<Vec<UpdateItem>, StoreError> {
     let entries = load_registry();
+    let mut set = tokio::task::JoinSet::new();
+    let mut iter = entries.into_iter().filter(|e| e.github_repo.is_some());
     let mut updates = Vec::new();
-    for entry in entries {
-        let Some(ref repo) = entry.github_repo else {
-            continue;
-        };
-        if let Ok(rel) = fetch_latest_github_appimage(repo).await {
-            if !rel.tag.is_empty() && rel.tag != entry.version {
-                updates.push(UpdateItem {
-                    id: entry.id,
-                    name: entry.name,
-                    old_version: entry.version,
-                    new_version: rel.tag,
-                    source: PackageSource::AppImage,
-                });
-            }
+
+    for _ in 0..4 {
+        if let Some(entry) = iter.next() {
+            set.spawn(async move {
+                let repo = entry.github_repo.clone().unwrap_or_default();
+                let rel = fetch_latest_github_appimage(&repo).await.ok()?;
+                if !rel.tag.is_empty() && rel.tag != entry.version {
+                    Some(UpdateItem {
+                        id: entry.id,
+                        name: entry.name,
+                        old_version: entry.version,
+                        new_version: rel.tag,
+                        source: PackageSource::AppImage,
+                    })
+                } else {
+                    None
+                }
+            });
         }
     }
+
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some(item)) = res {
+            updates.push(item);
+        }
+        if let Some(entry) = iter.next() {
+            set.spawn(async move {
+                let repo = entry.github_repo.clone().unwrap_or_default();
+                let rel = fetch_latest_github_appimage(&repo).await.ok()?;
+                if !rel.tag.is_empty() && rel.tag != entry.version {
+                    Some(UpdateItem {
+                        id: entry.id,
+                        name: entry.name,
+                        old_version: entry.version,
+                        new_version: rel.tag,
+                        source: PackageSource::AppImage,
+                    })
+                } else {
+                    None
+                }
+            });
+        }
+    }
+
     Ok(updates)
 }
 
@@ -1007,16 +1100,23 @@ where
 {
     on_log(format!("Querying GitHub latest release for {repo_input}..."));
     let rel = fetch_latest_github_appimage(repo_input).await?;
+    let safe_asset = Path::new(&rel.asset_name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| xdg::is_safe_filename(n))
+        .ok_or_else(|| StoreError::GitHub(format!("Unsafe asset filename: {}", rel.asset_name)))?
+        .to_string();
+
     on_log(format!(
         "Found {} ({}, {:.1} MiB)",
-        rel.asset_name,
+        safe_asset,
         rel.tag,
         rel.size as f64 / (1024.0 * 1024.0)
     ));
 
     std::fs::create_dir_all(dest_dir)?;
-    let tmp_path = dest_dir.join(format!(".{}.part", rel.asset_name));
-    let final_path = dest_dir.join(&rel.asset_name);
+    let tmp_path = dest_dir.join(format!(".{safe_asset}.part"));
+    let final_path = dest_dir.join(&safe_asset);
 
     let mut resp = github_http()
         .get(&rel.download_url)

@@ -144,19 +144,20 @@ impl UpdatesPage {
                     .any(|i| i.source.is_pacman_repo() || i.source.is_aur());
                 if has_sys {
                     p.runner.enqueue(TaskKind::UpdateAll);
-                }
-                for item in items {
-                    if item.source.is_flatpak() {
-                        p.runner.enqueue(TaskKind::UpdatePackage {
-                            id: item.id,
-                            name: item.name,
-                            source: item.source,
-                        });
-                    } else if item.source == PackageSource::AppImage {
-                        p.runner.enqueue(TaskKind::UpdateAppImage {
-                            id: item.id,
-                            name: item.name,
-                        });
+                } else {
+                    for item in items {
+                        if item.source.is_flatpak() {
+                            p.runner.enqueue(TaskKind::UpdatePackage {
+                                id: item.id,
+                                name: item.name,
+                                source: item.source,
+                            });
+                        } else if item.source == PackageSource::AppImage {
+                            p.runner.enqueue(TaskKind::UpdateAppImage {
+                                id: item.id,
+                                name: item.name,
+                            });
+                        }
                     }
                 }
             });

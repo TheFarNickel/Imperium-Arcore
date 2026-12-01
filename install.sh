@@ -31,11 +31,19 @@ download_prebuilt() {
     local stage
     stage="$(mktemp -d)"
     if curl -fsSL "${RELEASE_BASE}/${tarball}" -o "${stage}/${tarball}" 2>/dev/null; then
+        if curl -fsSL "${RELEASE_BASE}/SHA256SUMS.txt" -o "${stage}/SHA256SUMS.txt" 2>/dev/null; then
+            if ! (cd "${stage}" && sha256sum -c --ignore-missing --status SHA256SUMS.txt); then
+                echo "Checksum verification failed for ${tarball}; falling back to source build." >&2
+                rm -rf "${stage}"
+                return 1
+            fi
+        fi
         tar -xzf "${stage}/${tarball}" -C "${stage}"
         if [ "$target" = "gui" ] && [ -f "${stage}/imperium-arcore" ]; then
             install -Dm755 "${stage}/imperium-arcore" "$HOME/.local/bin/imperium-arcore"
             if [ -f "${stage}/io.github.imperium_arcore.App.desktop" ]; then
-                sed "s|^Exec=imperium-arcore$|Exec=$HOME/.local/bin/imperium-arcore|" \
+                awk -v bin="$HOME/.local/bin/imperium-arcore" \
+                    '{ if ($0 == "Exec=imperium-arcore") print "Exec=" bin; else print $0 }' \
                     "${stage}/io.github.imperium_arcore.App.desktop" > "$HOME/.local/share/applications/io.github.imperium_arcore.App.desktop"
             fi
             if [ -f "${stage}/imperium-arcore.png" ]; then
@@ -47,7 +55,8 @@ download_prebuilt() {
         if [ "$target" = "tui" ] && [ -f "${stage}/imperium-arcore-tui" ]; then
             install -Dm755 "${stage}/imperium-arcore-tui" "$HOME/.local/bin/imperium-arcore-tui"
             if [ -f "${stage}/imperium-arcore-tui.desktop" ]; then
-                sed "s|^Exec=imperium-arcore-tui$|Exec=$HOME/.local/bin/imperium-arcore-tui|" \
+                awk -v bin="$HOME/.local/bin/imperium-arcore-tui" \
+                    '{ if ($0 == "Exec=imperium-arcore-tui") print "Exec=" bin; else print $0 }' \
                     "${stage}/imperium-arcore-tui.desktop" > "$HOME/.local/share/applications/imperium-arcore-tui.desktop"
             fi
             if [ -f "${stage}/imperium-arcore.png" ]; then
