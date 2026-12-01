@@ -257,6 +257,31 @@ fn draw_sidebar(frame: &mut Frame, state: &TuiState, area: Rect) {
     frame.render_widget(block, area);
 
     let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(vec![
+        Span::styled("    ◢▲◣   ", Style::default().fg(ACCENT_CYAN)),
+        Span::styled(
+            "IM.CORE",
+            Style::default()
+                .fg(TEXT_MAIN)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("   ◢◤█◥◣  ", Style::default().fg(ACCENT_CYAN)),
+        Span::styled(
+            format!("v{}", crate::backend::self_update::CURRENT_VERSION),
+            Style::default().fg(ACCENT_VIOLET),
+        ),
+    ]));
+    lines.push(Line::from(Span::styled(
+        "  ◢◤ ◈ ◥◣ ",
+        Style::default().fg(ACCENT_CYAN),
+    )));
+    lines.push(Line::from(Span::styled(
+        " ◢◤━━┻━━◥◣",
+        Style::default().fg(ACCENT_CYAN),
+    )));
+    lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         "CATEGORIES (Tab)",
         Style::default()
@@ -1015,8 +1040,45 @@ fn draw_detail_panel(
     }
 
     let Some(ref detail) = state.detail else {
-        let p = Paragraph::new("Select a package to inspect details, dependencies, and actions.")
-            .style(Style::default().fg(TEXT_MUTED));
+        let splash = vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                "     ◢▲◣      ██╗███╗   ███╗   ██████╗ ██████╗ ██████╗ ███████╗",
+                Style::default().fg(ACCENT_CYAN),
+            )),
+            Line::from(Span::styled(
+                "    ◢◤█◥◣     ██║████╗ ████║  ██╔════╝██╔═══██╗██╔══██╗██╔════╝",
+                Style::default().fg(ACCENT_CYAN),
+            )),
+            Line::from(Span::styled(
+                "   ◢◤ █ ◥◣    ██║██╔████╔██║  ██║     ██║   ██║██████╔╝█████╗  ",
+                Style::default().fg(ACCENT_CYAN),
+            )),
+            Line::from(Span::styled(
+                "  ◢◤  ◈  ◥◣   ██║██║╚██╔╝██║  ██║     ██║   ██║██╔══██╗██╔══╝  ",
+                Style::default().fg(ACCENT_CYAN),
+            )),
+            Line::from(Span::styled(
+                " ◢◤━━━┻━━━◥◣  ██║██║ ╚═╝ ██║██╗╚██████╗╚██████╔╝██║  ██║███████╗",
+                Style::default().fg(ACCENT_CYAN),
+            )),
+            Line::from(Span::styled(
+                "◢◤         ◥◣ ╚═╝╚═╝     ╚═╝╚═╝ ╚═════╝ ╚═════╝ ╚═╝  ╚═╝╚══════╝",
+                Style::default().fg(ACCENT_CYAN),
+            )),
+            Line::from(Span::styled(
+                "I M P E R I U M   A R C O R E",
+                Style::default()
+                    .fg(ACCENT_VIOLET)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
+                "Select a package to inspect details, dependencies, and actions.",
+                Style::default().fg(TEXT_MUTED),
+            )),
+        ];
+        let p = Paragraph::new(splash).alignment(Alignment::Center);
         frame.render_widget(p, inner);
         return;
     };
