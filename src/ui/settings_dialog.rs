@@ -359,10 +359,39 @@ pub fn show_settings_dialog(
 
     security.add(&auth_row);
 
+    let partners = adw::PreferencesGroup::builder()
+        .title("Community & Partner Stores")
+        .description("Explore companion Arch & Linux app stores from our community")
+        .build();
+
+    let aur_store_row = adw::ActionRow::builder()
+        .title("AUR-store")
+        .subtitle("Fast, lightweight dedicated AUR storefront by TheFarNickel")
+        .build();
+    let aur_store_btn =
+        gtk4::LinkButton::with_label("https://github.com/TheFarNickel/AUR-store", "GitHub ↗");
+    aur_store_btn.set_valign(gtk4::Align::Center);
+    aur_store_btn.add_css_class("subtle-pill-btn");
+    aur_store_row.add_suffix(&aur_store_btn);
+
+    let flatstore_row = adw::ActionRow::builder()
+        .title("FlatStore")
+        .subtitle("Clean, focused Flatpak & Flathub desktop app store by whilnew")
+        .build();
+    let flatstore_btn =
+        gtk4::LinkButton::with_label("https://github.com/whilnew/FlatStore", "GitHub ↗");
+    flatstore_btn.set_valign(gtk4::Align::Center);
+    flatstore_btn.add_css_class("subtle-pill-btn");
+    flatstore_row.add_suffix(&flatstore_btn);
+
+    partners.add(&aur_store_row);
+    partners.add(&flatstore_row);
+
     page.add(&appearance);
     page.add(&sources);
     page.add(&storage);
     page.add(&security);
+    page.add(&partners);
     dialog.add(&page);
     dialog.present(Some(parent));
 }

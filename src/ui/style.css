@@ -563,3 +563,29 @@ window.storefront-window.light-theme .console-status {
 .light-theme .app-update-label {
     color: #0f172a;
 }
+
+.partner-promo-strip {
+    background: rgba(167, 139, 250, 0.08);
+    border: 1px solid rgba(167, 139, 250, 0.22);
+    border-radius: 12px;
+    padding: 6px 12px;
+}
+
+.partner-promo-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: rgba(226, 232, 240, 0.85);
+}
+
+.light-theme .partner-promo-label {
+    color: #334155;
+}
+
+.partner-link-pill {
+    background: rgba(56, 189, 248, 0.14);
+    border: 1px solid rgba(56, 189, 248, 0.32);
+    border-radius: 999px;
+    padding: 2px 10px;
+    font-size: 12px;
+    font-weight: 700;
+}

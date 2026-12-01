@@ -327,6 +327,22 @@ fn draw_sidebar(frame: &mut Frame, state: &TuiState, area: Rect) {
 
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
+        "PARTNERS",
+        Style::default()
+            .fg(TEXT_MUTED)
+            .add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(vec![
+        Span::styled(" ◆ ", Style::default().fg(ACCENT_VIOLET)),
+        Span::styled("AUR-store", Style::default().fg(TEXT_MAIN)),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled(" ◆ ", Style::default().fg(ACCENT_EMERALD)),
+        Span::styled("FlatStore", Style::default().fg(TEXT_MAIN)),
+    ]));
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
         " [o] Settings  [b] Rail",
         Style::default().fg(ACCENT_AMBER),
     )));
@@ -1262,7 +1278,7 @@ fn draw_footer(frame: &mut Frame, state: &TuiState, area: Rect) {
 }
 
 fn draw_settings_modal(frame: &mut Frame, state: &TuiState) {
-    let popup = centered_rect(60, 12, frame.area());
+    let popup = centered_rect(64, 15, frame.area());
     frame.render_widget(Clear, popup);
 
     let auth_status = if state.config.remember_password && auth::has_saved_password() {
@@ -1304,6 +1320,20 @@ fn draw_settings_modal(frame: &mut Frame, state: &TuiState) {
         "  Saved automatically to ~/.config/imperium-arcore/config.json",
         Style::default().fg(TEXT_MUTED),
     )));
+    lines.push(Line::from(vec![
+        Span::styled("  Partners: ", Style::default().fg(ACCENT_AMBER)),
+        Span::styled(
+            "github.com/TheFarNickel/AUR-store",
+            Style::default().fg(ACCENT_VIOLET),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("            ", Style::default().fg(TEXT_MUTED)),
+        Span::styled(
+            "github.com/whilnew/FlatStore",
+            Style::default().fg(ACCENT_EMERALD),
+        ),
+    ]));
 
     let p = Paragraph::new(lines)
         .style(Style::default().bg(BG_MODAL))

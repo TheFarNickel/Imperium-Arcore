@@ -183,6 +183,38 @@ impl SearchPage {
 
         body.append(&filter_bar);
 
+        let partner_strip = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        partner_strip.add_css_class("partner-promo-strip");
+        let partner_lbl = gtk4::Label::new(Some("✦ Also check out our partner stores:"));
+        partner_lbl.add_css_class("partner-promo-label");
+        let aur_link = gtk4::LinkButton::with_label(
+            "https://github.com/TheFarNickel/AUR-store",
+            "AUR-store ↗",
+        );
+        aur_link.add_css_class("partner-link-pill");
+        let flat_link = gtk4::LinkButton::with_label(
+            "https://github.com/whilnew/FlatStore",
+            "FlatStore ↗",
+        );
+        flat_link.add_css_class("partner-link-pill");
+        let partner_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        partner_spacer.set_hexpand(true);
+        let hide_partner = gtk4::Button::from_icon_name("window-close-symbolic");
+        hide_partner.add_css_class("flat");
+        hide_partner.set_tooltip_text(Some("Hide"));
+        {
+            let strip_c = partner_strip.clone();
+            hide_partner.connect_clicked(move |_| {
+                strip_c.set_visible(false);
+            });
+        }
+        partner_strip.append(&partner_lbl);
+        partner_strip.append(&aur_link);
+        partner_strip.append(&flat_link);
+        partner_strip.append(&partner_spacer);
+        partner_strip.append(&hide_partner);
+        body.append(&partner_strip);
+
         let section_label = gtk4::Label::new(None);
         section_label.add_css_class("section-heading");
         section_label.set_xalign(0.0);
