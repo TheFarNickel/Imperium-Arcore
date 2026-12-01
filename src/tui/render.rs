@@ -116,17 +116,40 @@ fn draw_top_bar(frame: &mut Frame, state: &TuiState, proto_name: &str, area: Rec
         ])
         .split(area);
 
-    let brand = Paragraph::new(Line::from(vec![
-        Span::styled(" ◆ ", Style::default().fg(ACCENT_CYAN)),
-        Span::styled(
-            "IMPERIUM ARCORE",
-            Style::default()
-                .fg(TEXT_MAIN)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" v0.1.4", Style::default().fg(TEXT_MUTED)),
-    ]))
-    .block(rounded_block(format!(" {proto_name} "), BORDER_DIM));
+    let brand_spans = if let Some(ref upd) = state.app_update {
+        vec![
+            Span::styled(" ◆ ", Style::default().fg(ACCENT_CYAN)),
+            Span::styled(
+                "ARCORE ",
+                Style::default()
+                    .fg(TEXT_MAIN)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" ⬆ {} [V] ", upd.tag),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(ACCENT_EMERALD)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]
+    } else {
+        vec![
+            Span::styled(" ◆ ", Style::default().fg(ACCENT_CYAN)),
+            Span::styled(
+                "IMPERIUM ARCORE",
+                Style::default()
+                    .fg(TEXT_MAIN)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" v{}", crate::backend::self_update::CURRENT_VERSION),
+                Style::default().fg(TEXT_MUTED),
+            ),
+        ]
+    };
+    let brand = Paragraph::new(Line::from(brand_spans))
+        .block(rounded_block(format!(" {proto_name} "), BORDER_DIM));
     frame.render_widget(brand, cols[0]);
 
     let tab_pill = |active: bool, label: String, badge_color: Color| -> Vec<Span<'static>> {
@@ -1362,6 +1385,15 @@ fn draw_confirm_modal(frame: &mut Frame, action: &ConfirmAction) {
             " Force Kill Process (SIGKILL) ".to_string(),
             format!("Immediately terminate '{name}' (PID {pid})? Unsaved work will be lost."),
             ACCENT_CORAL,
+        ),
+        ConfirmAction::SelfUpdate(info) => (
+            format!(" Update Imperium Arcore to {} ", info.tag),
+            format!(
+                "Current: v{} → New: {}. Download, verify SHA-256 checksum, and install now?",
+                crate::backend::self_update::CURRENT_VERSION,
+                info.tag
+            ),
+            ACCENT_EMERALD,
         ),
     };
 

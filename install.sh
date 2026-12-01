@@ -41,26 +41,26 @@ download_prebuilt() {
         tar -xzf "${stage}/${tarball}" -C "${stage}"
         if [ "$target" = "gui" ] && [ -f "${stage}/imperium-arcore" ]; then
             install -Dm755 "${stage}/imperium-arcore" "$HOME/.local/bin/imperium-arcore"
-            if [ -f "${stage}/io.github.imperium_arcore.App.desktop" ]; then
-                awk -v bin="$HOME/.local/bin/imperium-arcore" \
-                    '{ if ($0 == "Exec=imperium-arcore") print "Exec=" bin; else print $0 }' \
-                    "${stage}/io.github.imperium_arcore.App.desktop" > "$HOME/.local/share/applications/io.github.imperium_arcore.App.desktop"
-            fi
             if [ -f "${stage}/imperium-arcore.png" ]; then
                 install -Dm644 "${stage}/imperium-arcore.png" "$HOME/.local/share/icons/hicolor/256x256/apps/imperium-arcore.png"
+            fi
+            if [ -f "${stage}/io.github.imperium_arcore.App.desktop" ]; then
+                awk -v bin="$HOME/.local/bin/imperium-arcore" -v icn="$HOME/.local/share/icons/hicolor/256x256/apps/imperium-arcore.png" \
+                    '{ if ($0 == "Exec=imperium-arcore") print "Exec=" bin; else if ($0 == "Icon=imperium-arcore") print "Icon=" icn; else print $0 }' \
+                    "${stage}/io.github.imperium_arcore.App.desktop" > "$HOME/.local/share/applications/io.github.imperium_arcore.App.desktop"
             fi
             rm -rf "${stage}"
             return 0
         fi
         if [ "$target" = "tui" ] && [ -f "${stage}/imperium-arcore-tui" ]; then
             install -Dm755 "${stage}/imperium-arcore-tui" "$HOME/.local/bin/imperium-arcore-tui"
-            if [ -f "${stage}/imperium-arcore-tui.desktop" ]; then
-                awk -v bin="$HOME/.local/bin/imperium-arcore-tui" \
-                    '{ if ($0 == "Exec=imperium-arcore-tui") print "Exec=" bin; else print $0 }' \
-                    "${stage}/imperium-arcore-tui.desktop" > "$HOME/.local/share/applications/imperium-arcore-tui.desktop"
-            fi
             if [ -f "${stage}/imperium-arcore.png" ]; then
                 install -Dm644 "${stage}/imperium-arcore.png" "$HOME/.local/share/icons/hicolor/256x256/apps/imperium-arcore.png"
+            fi
+            if [ -f "${stage}/imperium-arcore-tui.desktop" ]; then
+                awk -v bin="$HOME/.local/bin/imperium-arcore-tui" -v icn="$HOME/.local/share/icons/hicolor/256x256/apps/imperium-arcore.png" \
+                    '{ if ($0 == "Exec=imperium-arcore-tui") print "Exec=" bin; else if ($0 == "Icon=imperium-arcore") print "Icon=" icn; else print $0 }' \
+                    "${stage}/imperium-arcore-tui.desktop" > "$HOME/.local/share/applications/imperium-arcore-tui.desktop"
             fi
             rm -rf "${stage}"
             return 0
@@ -96,25 +96,34 @@ install_from_source() {
         gui)
             cargo build --release --no-default-features --features gui --bin imperium-arcore
             install -Dm755 "target/release/imperium-arcore" "$HOME/.local/bin/imperium-arcore"
-            sed "s|^Exec=imperium-arcore$|Exec=$HOME/.local/bin/imperium-arcore|" \
+            awk -v bin="$HOME/.local/bin/imperium-arcore" -v icn="$HOME/.local/share/icons/hicolor/256x256/apps/imperium-arcore.png" \
+                '{ if ($0 == "Exec=imperium-arcore") print "Exec=" bin; else if ($0 == "Icon=imperium-arcore") print "Icon=" icn; else print $0 }' \
                 packaging/io.github.imperium_arcore.App.desktop > "$HOME/.local/share/applications/io.github.imperium_arcore.App.desktop"
             ;;
         tui)
             cargo build --release --no-default-features --features tui --bin imperium-arcore-tui
             install -Dm755 "target/release/imperium-arcore-tui" "$HOME/.local/bin/imperium-arcore-tui"
-            sed "s|^Exec=imperium-arcore-tui$|Exec=$HOME/.local/bin/imperium-arcore-tui|" \
+            awk -v bin="$HOME/.local/bin/imperium-arcore-tui" -v icn="$HOME/.local/share/icons/hicolor/256x256/apps/imperium-arcore.png" \
+                '{ if ($0 == "Exec=imperium-arcore-tui") print "Exec=" bin; else if ($0 == "Icon=imperium-arcore") print "Icon=" icn; else print $0 }' \
                 packaging/imperium-arcore-tui.desktop > "$HOME/.local/share/applications/imperium-arcore-tui.desktop"
             ;;
         all)
             cargo build --release --bins
             install -Dm755 "target/release/imperium-arcore" "$HOME/.local/bin/imperium-arcore"
             install -Dm755 "target/release/imperium-arcore-tui" "$HOME/.local/bin/imperium-arcore-tui"
-            sed "s|^Exec=imperium-arcore$|Exec=$HOME/.local/bin/imperium-arcore|" \
+            awk -v bin="$HOME/.local/bin/imperium-arcore" -v icn="$HOME/.local/share/icons/hicolor/256x256/apps/imperium-arcore.png" \
+                '{ if ($0 == "Exec=imperium-arcore") print "Exec=" bin; else if ($0 == "Icon=imperium-arcore") print "Icon=" icn; else print $0 }' \
                 packaging/io.github.imperium_arcore.App.desktop > "$HOME/.local/share/applications/io.github.imperium_arcore.App.desktop"
-            sed "s|^Exec=imperium-arcore-tui$|Exec=$HOME/.local/bin/imperium-arcore-tui|" \
+            awk -v bin="$HOME/.local/bin/imperium-arcore-tui" -v icn="$HOME/.local/share/icons/hicolor/256x256/apps/imperium-arcore.png" \
+                '{ if ($0 == "Exec=imperium-arcore-tui") print "Exec=" bin; else if ($0 == "Icon=imperium-arcore") print "Icon=" icn; else print $0 }' \
                 packaging/imperium-arcore-tui.desktop > "$HOME/.local/share/applications/imperium-arcore-tui.desktop"
             ;;
     esac
+}
+
+refresh_desktop_caches() {
+    command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" >/dev/null 2>&1 || true
+    command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
 }
 
 case "$MODE" in
@@ -147,6 +156,8 @@ case "$MODE" in
         exit 1
         ;;
 esac
+
+refresh_desktop_caches
 
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true

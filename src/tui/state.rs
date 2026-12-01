@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use crate::backend::featured::Category;
 use crate::backend::processes::SystemSnapshot;
+use crate::backend::self_update::AppReleaseInfo;
 use crate::config::AppConfig;
 use crate::model::{
     InstalledFilter, PackageDetail, PackageSource, PackageSummary, SourceFilter, TaskEvent,
@@ -87,6 +88,7 @@ pub enum ConfirmAction {
         pid: i32,
         name: String,
     },
+    SelfUpdate(AppReleaseInfo),
 }
 
 pub enum BackendMsg {
@@ -136,6 +138,13 @@ pub enum BackendMsg {
     IconFetched {
         pkg_id: String,
         path: PathBuf,
+    },
+    AppUpdateAvailable {
+        info: AppReleaseInfo,
+    },
+    AppUpdateFinished {
+        tag: String,
+        result: Result<(), String>,
     },
     Notice(String),
 }
@@ -204,6 +213,8 @@ pub struct TuiState {
     pub settings_selected: usize,
     pub show_help: bool,
     pub confirm_modal: Option<ConfirmAction>,
+    pub app_update: Option<AppReleaseInfo>,
+    pub app_updating: bool,
     pub tick: u64,
 }
 
@@ -272,6 +283,8 @@ impl TuiState {
             settings_selected: 0,
             show_help: false,
             confirm_modal: None,
+            app_update: None,
+            app_updating: false,
             tick: 0,
         }
     }

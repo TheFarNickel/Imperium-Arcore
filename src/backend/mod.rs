@@ -7,4 +7,5 @@ pub mod icons;
 pub mod pacman;
 pub mod processes;
 pub mod runner;
+pub mod self_update;
 pub mod xdg;

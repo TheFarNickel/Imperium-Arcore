@@ -547,3 +547,19 @@ window.storefront-window.light-theme .console-bar {
 window.storefront-window.light-theme .console-status {
     color: #334155;
 }
+
+.app-update-banner {
+    background: linear-gradient(90deg, rgba(14, 165, 233, 0.22), rgba(16, 185, 129, 0.18));
+    border-bottom: 1px solid rgba(56, 189, 248, 0.35);
+    padding: 8px 18px;
+}
+
+.app-update-label {
+    font-weight: 700;
+    font-size: 13px;
+    color: #e0f2fe;
+}
+
+.light-theme .app-update-label {
+    color: #0f172a;
+}

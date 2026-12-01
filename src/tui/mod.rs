@@ -23,6 +23,7 @@ use crate::backend::flatpak;
 use crate::backend::pacman;
 use crate::backend::processes;
 use crate::backend::runner::TaskRunnerHandle;
+use crate::backend::self_update::{self, AppTarget};
 use crate::config::LayoutMode;
 use crate::model::{InstalledFilter, PackageSource, SourceFilter, TaskEvent, TaskKind};
 use crate::tui::icons::TuiIconCache;
@@ -75,6 +76,7 @@ fn run_event_loop(
     spawn_updates_load(rt, &aur, &msg_tx, &mut state);
     spawn_processes_load(rt, &msg_tx);
     spawn_chaotic_check(rt, &msg_tx);
+    spawn_app_update_check(rt, &msg_tx);
 
     let mut last_proc_poll = Instant::now();
     let mut last_tick = Instant::now();
@@ -304,6 +306,27 @@ fn handle_backend_msg(
         }
         BackendMsg::IconFetched { pkg_id, path } => {
             icon_cache.insert_fetched_icon(&pkg_id, path);
+        }
+        BackendMsg::AppUpdateAvailable { info } => {
+            state.status_notice = Some(format!(
+                "New Imperium Arcore {} available! Press [V] to download & install.",
+                info.tag
+            ));
+            state.app_update = Some(info);
+        }
+        BackendMsg::AppUpdateFinished { tag, result } => {
+            state.app_updating = false;
+            match result {
+                Ok(()) => {
+                    state.app_update = None;
+                    state.status_notice = Some(format!(
+                        "Updated to {tag}! Quit [q] and restart imperium-arcore-tui to apply."
+                    ));
+                }
+                Err(e) => {
+                    state.status_notice = Some(format!("Self-update failed: {e}"));
+                }
+            }
         }
         BackendMsg::Notice(msg) => {
             state.status_notice = Some(msg);
@@ -827,6 +850,13 @@ fn handle_key(
             state.show_settings = true;
             state.settings_selected = 0;
         }
+        KeyCode::Char('V') => {
+            if !state.app_updating {
+                if let Some(info) = state.app_update.clone() {
+                    state.confirm_modal = Some(ConfirmAction::SelfUpdate(info));
+                }
+            }
+        }
         _ => {}
     }
 
@@ -888,6 +918,28 @@ fn handle_confirm_key(
                         state.status_notice = Some(format!("Force kill failed: {e}"));
                     }
                 }
+            }
+            ConfirmAction::SelfUpdate(info) => {
+                state.confirm_modal = None;
+                state.app_updating = true;
+                let tx = msg_tx.clone();
+                let use_saved_auth = state.config.remember_password;
+                rt.spawn(async move {
+                    let tx_prog = tx.clone();
+                    let tag = info.tag.clone();
+                    let res = self_update::download_and_install_update(
+                        &info,
+                        AppTarget::Tui,
+                        use_saved_auth,
+                        move |line| {
+                            let _ = tx_prog.send(BackendMsg::Notice(line));
+                        },
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string());
+                    let _ = tx.send(BackendMsg::AppUpdateFinished { tag, result: res });
+                });
             }
         },
         _ => {}
@@ -1203,6 +1255,18 @@ fn spawn_processes_load(
             .await
             .unwrap_or_else(|_| processes::collect_snapshot());
         let _ = tx.send(BackendMsg::ProcessesLoaded { snapshot });
+    });
+}
+
+fn spawn_app_update_check(
+    rt: &tokio::runtime::Handle,
+    msg_tx: &mpsc::UnboundedSender<BackendMsg>,
+) {
+    let tx = msg_tx.clone();
+    rt.spawn(async move {
+        if let Ok(Some(info)) = self_update::check_for_app_update(AppTarget::Tui).await {
+            let _ = tx.send(BackendMsg::AppUpdateAvailable { info });
+        }
     });
 }
 

@@ -1,11 +1,13 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use adw::prelude::*;
 use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
 
 use crate::backend::runner::TaskRunnerHandle;
+use crate::backend::self_update::{self, AppReleaseInfo, AppTarget};
 use crate::config::{AppConfig, ThemeMode};
 use crate::model::{PackageSummary, TaskEvent};
 use crate::ui::appimages_page::AppImagesPage;
@@ -21,6 +23,13 @@ use crate::ui::updates_page::UpdatesPage;
 const APP_ICON_BYTES: &[u8] = include_bytes!("../../assets/imperium-arcore.png");
 
 pub fn build_window(app: &adw::Application) -> adw::ApplicationWindow {
+    runtime().spawn(async {
+        let _ = tokio::task::spawn_blocking(|| {
+            self_update::ensure_desktop_icon_installed(APP_ICON_BYTES);
+        })
+        .await;
+    });
+
     let config = Rc::new(RefCell::new(AppConfig::load()));
 
     let (task_runner, task_rx) = TaskRunnerHandle::spawn(runtime().handle());
@@ -197,10 +206,31 @@ pub fn build_window(app: &adw::Application) -> adw::ApplicationWindow {
     omni_search.add_css_class("omni-search");
     header.pack_end(&omni_search);
 
+    let update_banner = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+    update_banner.add_css_class("app-update-banner");
+    update_banner.set_visible(false);
+
+    let update_label = gtk4::Label::new(None);
+    update_label.add_css_class("app-update-label");
+    update_label.set_hexpand(true);
+    update_label.set_xalign(0.0);
+
+    let update_now_btn = gtk4::Button::with_label("Update Now");
+    update_now_btn.add_css_class("cyan-action-btn");
+
+    let update_dismiss_btn = gtk4::Button::from_icon_name("window-close-symbolic");
+    update_dismiss_btn.add_css_class("flat");
+    update_dismiss_btn.set_tooltip_text(Some("Dismiss"));
+
+    update_banner.append(&update_label);
+    update_banner.append(&update_now_btn);
+    update_banner.append(&update_dismiss_btn);
+
     let main_col = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     main_col.set_hexpand(true);
     main_col.set_vexpand(true);
     main_col.append(&header);
+    main_col.append(&update_banner);
     main_col.append(&content_stack);
     main_col.append(drawer.widget());
 
@@ -383,6 +413,166 @@ pub fn build_window(app: &adw::Application) -> adw::ApplicationWindow {
                     }
                 }
             }
+        });
+    }
+
+    let pending_release: Rc<RefCell<Option<AppReleaseInfo>>> = Rc::new(RefCell::new(None));
+    {
+        let banner_c = update_banner.clone();
+        update_dismiss_btn.connect_clicked(move |_| {
+            banner_c.set_visible(false);
+        });
+    }
+    {
+        let rel_c = Rc::clone(&pending_release);
+        let win_c = window.clone();
+        let cfg_c = Rc::clone(&config);
+        let lbl_c = update_label.clone();
+        let btn_c = update_now_btn.clone();
+        let banner_c = update_banner.clone();
+        let toast_c = Rc::clone(&on_toast);
+        update_now_btn.connect_clicked(move |_| {
+            let Some(info) = rel_c.borrow().clone() else {
+                return;
+            };
+            let notes_preview: String = info
+                .notes
+                .lines()
+                .take(8)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let body = if notes_preview.trim().is_empty() {
+                format!(
+                    "Current version: v{}\nNew version: {}\n\nDownload, verify SHA-256 checksum, and install the update now?",
+                    self_update::CURRENT_VERSION,
+                    info.tag
+                )
+            } else {
+                format!(
+                    "Current version: v{}\nNew version: {}\n\n{}\n\nDownload, verify SHA-256 checksum, and install now?",
+                    self_update::CURRENT_VERSION,
+                    info.tag,
+                    notes_preview
+                )
+            };
+
+            let dlg = adw::AlertDialog::builder()
+                .heading(format!("Update to Imperium Arcore {}?", info.tag))
+                .body(body)
+                .build();
+            dlg.add_response("later", "Later");
+            dlg.add_response("install", "Download & Install");
+            dlg.set_response_appearance("install", adw::ResponseAppearance::Suggested);
+            dlg.set_default_response(Some("install"));
+            dlg.set_close_response("later");
+
+            let win_d = win_c.clone();
+            let lbl_d = lbl_c.clone();
+            let btn_d = btn_c.clone();
+            let banner_d = banner_c.clone();
+            let toast_d = Rc::clone(&toast_c);
+            let use_saved_auth = cfg_c.borrow().remember_password;
+            dlg.connect_response(None, move |_, resp| {
+                if resp != "install" {
+                    return;
+                }
+                btn_d.set_sensitive(false);
+                btn_d.set_label("Updating...");
+                let (prog_tx, prog_rx) = async_channel::unbounded::<String>();
+                let (done_tx, done_rx) =
+                    async_channel::bounded::<Result<std::path::PathBuf, String>>(1);
+                let info_bg = info.clone();
+                runtime().spawn(async move {
+                    let res = self_update::download_and_install_update(
+                        &info_bg,
+                        AppTarget::Gui,
+                        use_saved_auth,
+                        move |msg| {
+                            let _ = prog_tx.try_send(msg);
+                        },
+                    )
+                    .await
+                    .map_err(|e| e.to_string());
+                    let _ = done_tx.send(res).await;
+                });
+
+                let lbl_p = lbl_d.clone();
+                glib::spawn_future_local(async move {
+                    while let Ok(msg) = prog_rx.recv().await {
+                        lbl_p.set_text(&msg);
+                    }
+                });
+
+                let win_r = win_d.clone();
+                let lbl_r = lbl_d.clone();
+                let btn_r = btn_d.clone();
+                let banner_r = banner_d.clone();
+                let toast_r = Rc::clone(&toast_d);
+                let tag_r = info.tag.clone();
+                glib::spawn_future_local(async move {
+                    if let Ok(res) = done_rx.recv().await {
+                        match res {
+                            Ok(exe_path) => {
+                                banner_r.set_visible(false);
+                                toast_r(format!("Updated Imperium Arcore to {tag_r}!"));
+                                let restart_dlg = adw::AlertDialog::builder()
+                                    .heading(format!("Updated to {tag_r}!"))
+                                    .body("The update has been verified and installed. Restart Imperium Arcore now to apply it?")
+                                    .build();
+                                restart_dlg.add_response("later", "Later");
+                                restart_dlg.add_response("restart", "Restart Now");
+                                restart_dlg.set_response_appearance(
+                                    "restart",
+                                    adw::ResponseAppearance::Suggested,
+                                );
+                                restart_dlg.set_default_response(Some("restart"));
+                                let win_close = win_r.clone();
+                                restart_dlg.connect_response(None, move |_, r| {
+                                    if r == "restart" {
+                                        if self_update::spawn_restarted_app(&exe_path).is_ok() {
+                                            win_close.close();
+                                        }
+                                    }
+                                });
+                                restart_dlg.present(Some(&win_r));
+                            }
+                            Err(e) => {
+                                btn_r.set_sensitive(true);
+                                btn_r.set_label("Retry Update");
+                                lbl_r.set_text(&format!("Update failed: {e}"));
+                                toast_r(format!("App update failed: {e}"));
+                            }
+                        }
+                    }
+                });
+            });
+            dlg.present(Some(&win_c));
+        });
+    }
+
+    {
+        let rel_c = Rc::clone(&pending_release);
+        let banner_c = update_banner.clone();
+        let lbl_c = update_label.clone();
+        let toast_c = Rc::clone(&on_toast);
+        glib::timeout_add_local_once(std::time::Duration::from_secs(2), move || {
+            let (tx, rx) = async_channel::bounded(1);
+            runtime().spawn(async move {
+                let res = self_update::check_for_app_update(AppTarget::Gui).await;
+                let _ = tx.send(res).await;
+            });
+            glib::spawn_future_local(async move {
+                if let Ok(Ok(Some(info))) = rx.recv().await {
+                    lbl_c.set_text(&format!(
+                        "✦ Imperium Arcore {} is available (current: v{})",
+                        info.tag,
+                        self_update::CURRENT_VERSION
+                    ));
+                    *rel_c.borrow_mut() = Some(info.clone());
+                    banner_c.set_visible(true);
+                    toast_c(format!("Update available: Imperium Arcore {}", info.tag));
+                }
+            });
         });
     }
 
